@@ -3,7 +3,7 @@ package raft
 import java.nio.charset.StandardCharsets
 import scala.concurrent.duration.*
 
-import cats.effect.{IO, Ref}
+import cats.effect.{Deferred, IO, Ref}
 import cats.effect.unsafe.implicits.global
 import cats.syntax.all.*
 import fs2.{Chunk, Stream}
@@ -19,11 +19,14 @@ import raft.impl.{
 }
 import raft.message.RaftMessage.{
   AppendEntriesRequest,
+  AppendEntriesResponse,
   InstallSnapshotRequest,
+  ReadIndexHeartbeatRequest,
   RequestVoteRequest,
+  RequestVoteResponse,
   TimeoutNowRequest
 }
-import raft.spi.{CompactionPolicy, StateMachine}
+import raft.spi.{CompactionPolicy, LogStore, StateMachine}
 import raft.state.*
 import raft.state.NodeState.*
 
@@ -94,6 +97,18 @@ class RaftNodeSpec extends AnyFlatSpec with Matchers:
         else IO.sleep(20.millis) *> awaitCondition(cond, retries - 1)
     }
 
+  // n1 campaigns via TimeoutNow and wins `term` with the fake voters' grants
+  private def winElection(
+      transport: InMemTransport[IO],
+      term: Long,
+      voters: List[NodeId]
+  ): IO[Unit] =
+    transport.inbox.offer(
+      voters.head -> TimeoutNowRequest(term - 1L, voters.head)
+    ) *> voters.traverse_(id =>
+      transport.inbox.offer(id -> RequestVoteResponse(term, voteGranted = true))
+    )
+
   "InMemStableStore" should "atomically read and persist HardState" in {
     val prog = for
       store <- InMemStableStore[IO]()
@@ -152,7 +167,7 @@ class RaftNodeSpec extends AnyFlatSpec with Matchers:
     prog.unsafeRunSync()
   }
 
-  it should "drop AppendEntries, InstallSnapshot and TimeoutNow whose leaderId differs from the transport sender" in {
+  it should "drop AppendEntries, InstallSnapshot, TimeoutNow and ReadIndexHeartbeat whose leaderId differs from the transport sender" in {
     val n1 = NodeId("n1")
     val n2 = NodeId("n2")
     val n3 = NodeId("n3")
@@ -165,7 +180,8 @@ class RaftNodeSpec extends AnyFlatSpec with Matchers:
     val spoofed = List(
       AppendEntriesRequest(9L, n3, 0L, 0L, Nil, 0L),
       InstallSnapshotRequest(9L, n3, 5L, 9L, 0L, Bytes.empty, done = true),
-      TimeoutNowRequest(9L, n3)
+      TimeoutNowRequest(9L, n3),
+      ReadIndexHeartbeatRequest(9L, n3, "spoofed-read")
     )
 
     spoofed.foreach { msg =>
@@ -199,6 +215,251 @@ class RaftNodeSpec extends AnyFlatSpec with Matchers:
 
       prog.unsafeRunSync()
     }
+  }
+
+  it should "snapshot the applied config, not an uncommitted appended one, and not regress to an applied older config" in {
+    val n1 = NodeId("n1")
+    val n2 = NodeId("n2")
+    val n3 = NodeId("n3")
+    val n4 = NodeId("n4")
+    val oldCfg = ClusterConfig(Set(n1, n2, n3))
+    val jointCfg =
+      oldCfg.beginJointConsensus(oldCfg.members.updated(n4, NodeRole.Voter))
+    val newCfg = jointCfg.completeJointConsensus
+    val cfg = RaftConfig(
+      localId = n1,
+      electionTimeoutMin = 10.seconds,
+      electionTimeoutMax = 20.seconds,
+      compaction = CompactionConfig(
+        level = CompactionLevel.Custom,
+        policy = Some(CompactionPolicy.threshold[IO](1L))
+      )
+    )
+    val entries = List(
+      Log.command(1L, 1L, "k=v".getBytes(StandardCharsets.UTF_8)),
+      Log.configuration(2L, 1L, jointCfg),
+      Log.configuration(3L, 1L, newCfg)
+    )
+
+    val prog = for
+      transport <- InMemTransport[IO](n1)
+      timerSvc <- DefaultTimerService[IO]
+      sm <- Ref
+        .of[IO, Map[String, String]](Map.empty)
+        .map(new KvStateMachine(_))
+      logStore <- InMemLogStore[IO]()
+      stableStore <- InMemStableStore[IO]()
+      snapStore <- InMemSnapshotStore[IO]()
+      result <- RaftNode[IO](
+        cfg,
+        oldCfg,
+        transport,
+        logStore,
+        stableStore,
+        sm,
+        timerSvc,
+        snapshotStoreOpt = Some(snapStore)
+      ).use { node =>
+        def snapAt(idx: Long) = awaitCondition(
+          snapStore.loadLatest.map(_.exists(_.lastIncludedIndex >= idx))
+        ) *> snapStore.loadLatest.map(_.flatMap(_.config))
+        for
+          _ <- node.start
+          // joint@2 and new@3 appended but only index 1 committed
+          _ <- transport.inbox.offer(
+            n2 -> AppendEntriesRequest(1L, n2, 0L, 0L, entries, 1L)
+          )
+          snap1Cfg <- snapAt(1L)
+          // commit joint@2 while new@3 is still the latest config in the log
+          _ <- transport.inbox.offer(
+            n2 -> AppendEntriesRequest(1L, n2, 3L, 1L, Nil, 2L)
+          )
+          snap2Cfg <- snapAt(2L)
+          current <- node.getClusterConfig
+        yield (snap1Cfg, snap2Cfg, current)
+      }
+    yield
+      val (snap1Cfg, snap2Cfg, current) = result
+      snap1Cfg shouldBe Some(oldCfg)
+      snap2Cfg shouldBe Some(jointCfg)
+      current shouldBe newCfg
+
+    prog.unsafeRunSync()
+  }
+
+  it should "re-commit a joint config known only from a snapshot before appending C_new" in {
+    val n1 = NodeId("n1")
+    val n2 = NodeId("n2")
+    val n3 = NodeId("n3")
+    val n4 = NodeId("n4")
+    val oldCfg = ClusterConfig(Set(n1, n2, n3))
+    val jointCfg =
+      oldCfg.beginJointConsensus(oldCfg.members.updated(n4, NodeRole.Voter))
+    val newCfg = jointCfg.completeJointConsensus
+    val cfg = RaftConfig(
+      localId = n1,
+      electionTimeoutMin = 10.seconds,
+      electionTimeoutMax = 20.seconds
+    )
+
+    val prog = for
+      transport <- InMemTransport[IO](n1)
+      timerSvc <- DefaultTimerService[IO]
+      sm <- Ref
+        .of[IO, Map[String, String]](Map.empty)
+        .map(new KvStateMachine(_))
+      logStore <- InMemLogStore[IO]()
+      stableStore <- InMemStableStore[IO]()
+      _ <- stableStore.setHardState(Term.unsafeFrom(1L), None)
+      snapStore <- InMemSnapshotStore[IO]()
+      // older releases snapshotted the latest appended config, so this joint one may never have committed
+      _ <- snapStore.save(Snapshot[IO](1L, 1L, Stream.empty, Some(jointCfg)))
+      result <- RaftNode[IO](
+        cfg,
+        oldCfg,
+        transport,
+        logStore,
+        stableStore,
+        sm,
+        timerSvc,
+        snapshotStoreOpt = Some(snapStore)
+      ).use { node =>
+        val firstCfgAfterSnapshot = logStore.lastIndex.flatMap { last =>
+          if last.value < 2L then IO.pure(None)
+          else
+            logStore
+              .getRange(LogIndex.unsafeFrom(2L), last)
+              .map(_.find(_.logType == LogType.Configuration))
+        }
+        for
+          _ <- node.start
+          _ <- winElection(transport, 2L, List(n2, n3))
+          _ <- awaitCondition(firstCfgAfterSnapshot.map(_.isDefined))
+          first <- firstCfgAfterSnapshot
+          uncommitted <- node.getClusterConfig
+          // a joint quorum acks it, so it commits and C_new follows
+          _ <- List(n2, n3).traverse_(id =>
+            transport.inbox.offer(id -> AppendEntriesResponse(2L, true, 2L))
+          )
+          _ <- awaitCondition(node.getClusterConfig.map(_ == newCfg))
+        yield (
+          first.flatMap(e => ClusterConfig.decodeBytes(e.payload).toOption),
+          uncommitted
+        )
+      }
+    yield result shouldBe (Some(jointCfg), jointCfg)
+
+    prog.unsafeRunSync()
+  }
+
+  it should "fail a direct proposal whose append overlaps shutdown instead of leaving it hanging" in {
+    val n1 = NodeId("n1")
+    val n2 = NodeId("n2")
+    val n3 = NodeId("n3")
+    val cfg = RaftConfig(
+      localId = n1,
+      electionTimeoutMin = 10.seconds,
+      electionTimeoutMax = 20.seconds
+    )
+
+    val prog = for
+      transport <- InMemTransport[IO](n1)
+      timerSvc <- DefaultTimerService[IO]
+      sm <- Ref
+        .of[IO, Map[String, String]](Map.empty)
+        .map(new KvStateMachine(_))
+      inner <- InMemLogStore[IO]()
+      armed <- Ref.of[IO, Boolean](false)
+      entered <- Deferred[IO, Unit]
+      release <- Deferred[IO, Unit]
+      // a slow fsync: once armed, the next append parks until released
+      logStore = new LogStore[IO]:
+        export inner.{get, getRange, lastIndex, termAt, isEmpty}
+        export inner.{truncateFrom, clear, discardBefore}
+        def append(entries: Seq[Log]): IO[Unit] =
+          armed.getAndSet(false).flatMap { park =>
+            if park then entered.complete(()) *> release.get else IO.unit
+          } *> inner.append(entries)
+      stableStore <- InMemStableStore[IO]()
+      result <- RaftNode[IO](
+        cfg,
+        ClusterConfig(Set(n1, n2, n3)),
+        transport,
+        logStore,
+        stableStore,
+        sm,
+        timerSvc
+      ).use { node =>
+        for
+          _ <- node.start
+          _ <- winElection(transport, 1L, List(n2))
+          // leader's own no-op is in the log
+          _ <- awaitCondition(inner.lastIndex.map(_.value >= 1L))
+          _ <- armed.set(true)
+          proposal <- node
+            .proposeAndCommit("k=v".getBytes(StandardCharsets.UTF_8))
+            .timeout(5.seconds)
+            .attempt
+            .start
+          _ <- entered.get
+          _ <- node.shutdown.start
+          // give a shutdown that ignores the in-flight append time to finish first
+          _ <- IO.sleep(300.millis)
+          _ <- release.complete(())
+          res <- proposal.joinWithNever
+        yield res
+      }
+    yield result shouldBe Left(RaftError.ProposalDropped("Node shutting down"))
+
+    prog.unsafeRunSync()
+  }
+
+  it should "fail batched proposals the batcher holds at shutdown instead of leaving them hanging" in {
+    val n1 = NodeId("n1")
+    val n2 = NodeId("n2")
+    val n3 = NodeId("n3")
+    val cfg = RaftConfig(
+      localId = n1,
+      electionTimeoutMin = 10.seconds,
+      electionTimeoutMax = 20.seconds,
+      batching = BatchConfig(enabled = true, maxWait = 1.second)
+    )
+
+    val prog = for
+      transport <- InMemTransport[IO](n1)
+      timerSvc <- DefaultTimerService[IO]
+      sm <- Ref
+        .of[IO, Map[String, String]](Map.empty)
+        .map(new KvStateMachine(_))
+      logStore <- InMemLogStore[IO]()
+      stableStore <- InMemStableStore[IO]()
+      result <- RaftNode[IO](
+        cfg,
+        ClusterConfig(Set(n1, n2, n3)),
+        transport,
+        logStore,
+        stableStore,
+        sm,
+        timerSvc
+      ).use { node =>
+        for
+          _ <- node.start
+          _ <- winElection(transport, 1L, List(n2))
+          _ <- awaitCondition(node.getState.map(_.isInstanceOf[Leader]))
+          proposal <- node
+            .proposeAndCommit("k=v".getBytes(StandardCharsets.UTF_8))
+            .timeout(5.seconds)
+            .attempt
+            .start
+          // the batcher has taken it and is waiting out maxWait for more
+          _ <- IO.sleep(200.millis)
+          _ <- node.shutdown
+          res <- proposal.joinWithNever
+        yield res
+      }
+    yield result shouldBe Left(RaftError.ProposalDropped("Node shutting down"))
+
+    prog.unsafeRunSync()
   }
 
   "RaftNode (3-node cluster)" should "commit proposeAndCommit, serve readIndex & leaseRead, and reject follower writes" in {

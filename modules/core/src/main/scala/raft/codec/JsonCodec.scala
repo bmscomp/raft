@@ -94,6 +94,14 @@ object JsonCodec extends SimpleMessageCodec[String]:
           reqId
         )},"success":$success,"readIndex":$readIdx}"""
 
+    case ReadIndexHeartbeatRequest(term, leaderId, ctx) =>
+      s"""{"type":"RI_HB_REQ","v":$VERSION,"term":$term,"leader":${quote(
+          leaderId.value
+        )},"ctx":${quote(ctx)}}"""
+
+    case ReadIndexHeartbeatResponse(term, ctx) =>
+      s"""{"type":"RI_HB_RESP","v":$VERSION,"term":$term,"ctx":${quote(ctx)}}"""
+
     case AddServerRequest(term, server, isLearner) =>
       s"""{"type":"ADD_REQ","v":$VERSION,"term":$term,"server":${quote(
           server.value
@@ -283,6 +291,19 @@ object JsonCodec extends SimpleMessageCodec[String]:
         success <- getBool(fields, "success", msgType)
         readIdx <- getLong(fields, "readIndex", msgType)
       yield ReadIndexResponse(reqId, success, readIdx)
+
+    case "RI_HB_REQ" =>
+      for
+        term <- getLong(fields, "term", msgType)
+        leader <- getStr(fields, "leader", msgType)
+        ctx <- getStr(fields, "ctx", msgType)
+      yield ReadIndexHeartbeatRequest(term, NodeId(leader), ctx)
+
+    case "RI_HB_RESP" =>
+      for
+        term <- getLong(fields, "term", msgType)
+        ctx <- getStr(fields, "ctx", msgType)
+      yield ReadIndexHeartbeatResponse(term, ctx)
 
     case "ADD_REQ" =>
       for

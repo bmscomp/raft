@@ -740,7 +740,17 @@ class DeterministicSimulationSpec extends AnyFlatSpec with Matchers:
         shrunkProposed shouldBe true
 
         // Stage 4: Finalize shrink, run more writes/reads, and converge final 3-voter cluster
+        var shrinkReproposals = 0
         for _ <- 1 to 70 do
+          // An uncommitted shrink may be overwritten by a newer leader (legal Raft); re-propose it.
+          sim.activeLeaders.headOption.foreach { leaderId =>
+            val cfg = sim.nodes(leaderId).clusterConfig
+            if !cfg.isInJointConsensus && cfg.voters.size == 5 &&
+              sim.nodes(leaderId).proposeConfChange(finalThreeMembers).isRight
+            then
+              shrinkReproposals += 1
+              sim.drainNode(leaderId, chaosEnabled = false)
+          }
           sim.stepSimulation(
             chaosEnabled = false,
             proposeEnabled = true,
@@ -750,6 +760,11 @@ class DeterministicSimulationSpec extends AnyFlatSpec with Matchers:
           )
         for _ <- 1 to 40 do
           sim.stepSimulation(chaosEnabled = false, proposeEnabled = false)
+
+        // A bound, so retries cannot mask a regression that keeps discarding the shrink.
+        withClue(s"[Seed $seed] Stage 4 shrink re-proposals:") {
+          shrinkReproposals should be <= 1
+        }
 
         val finalVoters = initialThree.toVector.sortBy(_.value)
         val leaders =

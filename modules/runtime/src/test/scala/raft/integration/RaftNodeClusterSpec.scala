@@ -1,5 +1,6 @@
 package raft.integration
 
+import java.io.IOException
 import java.nio.charset.StandardCharsets
 import scala.concurrent.duration.*
 
@@ -10,6 +11,9 @@ import cats.syntax.all.*
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
 
+import raft.impl.InMemTransport
+import raft.message.RaftMessage
+import raft.spi.RaftTransport
 import raft.state.*
 import raft.state.NodeState.*
 
@@ -270,6 +274,85 @@ class RaftNodeClusterSpec extends AnyFlatSpec with Matchers:
             )
           )
         yield ()
+      }
+
+    prog.unsafeRunSync()
+  }
+
+  "RaftNode event loop" should "fail-stop when the state machine throws, so pending and later proposals fail instead of hanging" in {
+    val ids = List(n1, n2, n3)
+    val clusterCfg = ClusterConfig(ids.toSet)
+
+    val prog = RuntimeClusterHarness
+      .clusterResource(ids, _ => clusterCfg)
+      .use { cluster =>
+        for
+          leaderPair <- cluster.awaitLeader()
+          (_, leader) = leaderPair
+          poisoned <- leader
+            .proposeAndCommit(utf8("FAIL:boom"))
+            .timeout(5.seconds)
+            .attempt
+          next <- leader
+            .proposeAndCommit(utf8("k=v"))
+            .timeout(5.seconds)
+            .attempt
+          read <- leader.readIndex.timeout(5.seconds).attempt
+          state <- leader.getState
+        yield {
+          // these reasons come only from shutdown, not from a plain step-down
+          poisoned shouldBe Left(
+            RaftError.ProposalDropped("Node shutting down")
+          )
+          next.swap.toOption.get shouldBe a[RaftError]
+          read shouldBe Left(RaftError.ProposalDropped("Node is shut down"))
+          state should not be a[Leader]
+        }
+      }
+
+    prog.unsafeRunSync()
+  }
+
+  it should "survive transport send failures to an unreachable peer with sequential dispatch" in {
+    val ids = List(n1, n2, n3)
+    val clusterCfg = ClusterConfig(ids.toSet)
+    // models a real transport raising once its retries to a down peer are exhausted
+    def unreachableN3(inner: InMemTransport[IO]): RaftTransport[IO] =
+      new RaftTransport[IO]:
+        private def down = IO.raiseError(new IOException("n3 unreachable"))
+        def send(to: NodeId, msg: RaftMessage): IO[Unit] =
+          if to == n3 then down else inner.send(to, msg)
+        def sendBatch(to: NodeId, msgs: Seq[RaftMessage]): IO[Unit] =
+          if to == n3 then down else inner.sendBatch(to, msgs)
+        def broadcast(msg: RaftMessage): IO[Unit] = inner.broadcast(msg)
+        def receive = inner.receive
+        def localAddress: IO[String] = inner.localAddress
+        def shutdown: IO[Unit] = inner.shutdown
+
+    val prog = RuntimeClusterHarness
+      .clusterResource(
+        ids,
+        _ => clusterCfg,
+        configFor = id =>
+          RuntimeClusterHarness
+            .fastConfig(id)
+            .copy(parallelReplicationEnabled = false),
+        autoStartIds = Some(Set(n1, n2)),
+        transportFor = (_, t) => unreachableN3(t)
+      )
+      .use { cluster =>
+        for
+          leaderPair <- cluster.awaitLeader(List(n1, n2))
+          (_, leader) = leaderPair
+          committed <- leader
+            .proposeAndCommit(utf8("k=v"))
+            .timeout(5.seconds)
+            .attempt
+          state <- leader.getState
+        yield {
+          committed.isRight shouldBe true
+          state shouldBe a[Leader]
+        }
       }
 
     prog.unsafeRunSync()

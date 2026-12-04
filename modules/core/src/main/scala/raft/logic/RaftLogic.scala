@@ -91,7 +91,6 @@ object RaftLogic:
           req,
           config,
           lastLogIndex,
-          lastLogTerm,
           clusterSize,
           getTermAt,
           clusterOpt
@@ -162,6 +161,19 @@ object RaftLogic:
 
       case CheckQuorumTimeout =>
         onCheckQuorum(state, config, clusterSize, clusterOpt)
+
+      case req: ReadIndexHeartbeatRequest =>
+        onReadIndexHeartbeat(state, req, config)
+
+      case resp: ReadIndexHeartbeatResponse =>
+        onReadIndexHeartbeatResponse(
+          state,
+          resp,
+          config,
+          clusterSize,
+          sender,
+          clusterOpt
+        )
 
       case _: ReadIndexResponse | _: AddServerResponse |
           _: RemoveServerResponse =>
@@ -356,6 +368,40 @@ object RaftLogic:
         ResetElectionTimer
       )
 
+  /** Recognise `leaderId` as leader of `term` (`term >= state.term`): step down
+    * and keep or clear the vote as for its `AppendEntries`, no log change.
+    */
+  private def followLeader(
+      state: NodeState,
+      term: Long,
+      leaderId: NodeId,
+      config: RaftConfig
+  ): (Follower, List[Effect]) =
+    val steppedDown = term > state.term
+    val stopLeaderEff =
+      if steppedDown then
+        stepDownEffectsFromLeader(
+          state,
+          s"Leader stepped down to term $term",
+          Some(leaderId)
+        )
+      else Nil
+
+    val votedForAfterStep: Option[NodeId] = state match
+      case f: Follower if !steppedDown  => f.votedFor
+      case c: Candidate if !steppedDown =>
+        if c.votesReceived.contains(config.localId) then Some(config.localId)
+        else None
+      case _ => None
+
+    val hardStateEff =
+      if steppedDown then List(PersistHardState(term, None)) else Nil
+
+    (
+      Follower(term, votedForAfterStep, Some(leaderId), state.commitIndex),
+      stopLeaderEff ++ hardStateEff :+ ResetElectionTimer
+    )
+
   private def onAppendEntries(
       state: NodeState,
       req: AppendEntriesRequest,
@@ -367,29 +413,9 @@ object RaftLogic:
       val response = AppendEntriesResponse(state.term, success = false, 0L)
       Transition.withEffect(state, SendMessage(req.leaderId, response))
     else
-      val steppedDown = req.term > state.term
-      val stopLeaderEff =
-        if steppedDown then
-          stepDownEffectsFromLeader(
-            state,
-            s"Leader stepped down to term ${req.term}",
-            Some(req.leaderId)
-          )
-        else Nil
-
-      val votedForAfterStep: Option[NodeId] = state match
-        case f: Follower if !steppedDown  => f.votedFor
-        case c: Candidate if !steppedDown =>
-          if c.votesReceived.contains(config.localId) then Some(config.localId)
-          else None
-        case _ => None
-
-      val hardStateEff =
-        if steppedDown then List(PersistHardState(req.term, None)) else Nil
-
+      val (baseFollower, leaderEff) =
+        followLeader(state, req.term, req.leaderId, config)
       val prevCommit = state.commitIndex
-      val baseFollower =
-        Follower(req.term, votedForAfterStep, Some(req.leaderId), prevCommit)
 
       // Guard already-committed prefix (tikv/raft-rs §5.3 safety rule):
       // never conflict-check or truncate indices <= prevCommit.
@@ -403,10 +429,7 @@ object RaftLogic:
         )
         Transition(
           baseFollower,
-          stopLeaderEff ++ hardStateEff ++ List(
-            ResetElectionTimer,
-            SendMessage(req.leaderId, response)
-          )
+          leaderEff :+ SendMessage(req.leaderId, response)
         )
       else
         val (effectivePrevIdx, effectiveEntries, prevMatches) =
@@ -438,10 +461,7 @@ object RaftLogic:
           )
           Transition(
             baseFollower,
-            stopLeaderEff ++ hardStateEff ++ List(
-              ResetElectionTimer,
-              SendMessage(req.leaderId, response)
-            )
+            leaderEff :+ SendMessage(req.leaderId, response)
           )
         else
           val (truncateEff, entriesToAppend) =
@@ -451,12 +471,7 @@ object RaftLogic:
             if req.leaderCommit > prevCommit then
               math.max(prevCommit, math.min(req.leaderCommit, newMatchIndex))
             else prevCommit
-          val finalFollower = Follower(
-            req.term,
-            votedForAfterStep,
-            Some(req.leaderId),
-            candidateCommit
-          )
+          val finalFollower = baseFollower.copy(commitIndex = candidateCommit)
           val response = AppendEntriesResponse(
             term = req.term,
             success = true,
@@ -472,8 +487,7 @@ object RaftLogic:
 
           Transition(
             finalFollower,
-            stopLeaderEff ++ hardStateEff ++ List(ResetElectionTimer) ++
-              truncateEff ++ appendEff ++ commitEff ++
+            leaderEff ++ truncateEff ++ appendEff ++ commitEff ++
               List(SendMessage(req.leaderId, response))
           )
 
@@ -595,21 +609,14 @@ object RaftLogic:
                       leaderLastIndex
                     )
 
-                val (leaderAfterReads, readEffects) =
-                  resolvePendingReads(
-                    updatedLeader0.withCommitIndex(newCommit),
-                    peerId,
-                    config.localId,
-                    clusterSize,
-                    clusterOpt
-                  )
+                val committedLeader = updatedLeader0.withCommitIndex(newCommit)
 
                 val (finalLeader, transferEffects) =
-                  leaderAfterReads.transferTarget match
+                  committedLeader.transferTarget match
                     case Some(target)
                         if target == peerId && updatedMatch >= leaderLastIndex =>
                       (
-                        leaderAfterReads.copy(
+                        committedLeader.copy(
                           transferTarget = None,
                           leaseUntil = 0L
                         ),
@@ -621,7 +628,7 @@ object RaftLogic:
                           )
                         )
                       )
-                    case _ => (leaderAfterReads, Nil)
+                    case _ => (committedLeader, Nil)
 
                 val commitEff =
                   if newCommit > leader.commitIndex then
@@ -630,7 +637,7 @@ object RaftLogic:
 
                 Transition(
                   finalLeader,
-                  commitEff ++ readEffects ++ transferEffects
+                  commitEff ++ transferEffects
                 )
               else
                 val currentNext =
@@ -684,28 +691,91 @@ object RaftLogic:
     else if getTermAt(currentIndex).contains(targetTerm) then Some(currentIndex)
     else findLastIndexWithTerm(targetTerm, currentIndex - 1L, getTermAt)
 
-  private def resolvePendingReads(
-      leader: Leader,
-      ackFrom: NodeId,
-      localId: NodeId,
-      clusterSize: Int,
-      clusterOpt: Option[ClusterConfig]
-  ): (Leader, List[Effect]) =
-    if leader.pendingReads.isEmpty then (leader, Nil)
+  /** Leadership probe for a pending read (§6.4): recognise the sender as leader
+    * and echo `ctx`; a stale probe gets our term, a same-term leader stays
+    * silent (an echo would count as an ack).
+    */
+  private def onReadIndexHeartbeat(
+      state: NodeState,
+      req: ReadIndexHeartbeatRequest,
+      config: RaftConfig
+  ): Transition =
+    if req.term < state.term then
+      Transition.withEffect(
+        state,
+        SendMessage(
+          req.leaderId,
+          ReadIndexHeartbeatResponse(state.term, req.ctx)
+        )
+      )
+    else if req.term == state.term && state.isLeader then Transition.pure(state)
     else
-      val (remaining, readyEffectsRev) =
-        leader.pendingReads.foldLeft(
-          (Map.empty[String, PendingRead], List.empty[Effect])
-        ) { case ((remAcc, effAcc), (id, pending)) =>
-          val updatedAcks = pending.acks + localId + ackFrom
-          val hasQuorum = clusterOpt match
-            case Some(cl) => cl.hasQuorum(updatedAcks)
-            case None     => updatedAcks.size > clusterSize / 2
-          if hasQuorum then
-            (remAcc, ReadIndexReady(id, pending.readIndex) :: effAcc)
-          else (remAcc.updated(id, pending.copy(acks = updatedAcks)), effAcc)
-        }
-      (leader.copy(pendingReads = remaining), readyEffectsRev.reverse)
+      val (follower, leaderEff) =
+        followLeader(state, req.term, req.leaderId, config)
+      Transition(
+        follower,
+        leaderEff :+ SendMessage(
+          req.leaderId,
+          ReadIndexHeartbeatResponse(req.term, req.ctx)
+        )
+      )
+
+  private def onReadIndexHeartbeatResponse(
+      state: NodeState,
+      resp: ReadIndexHeartbeatResponse,
+      config: RaftConfig,
+      clusterSize: Int,
+      sender: Option[NodeId],
+      clusterOpt: Option[ClusterConfig]
+  ): Transition =
+    if resp.term > state.term then
+      val stopEff = stepDownEffectsFromLeader(
+        state,
+        s"Leader stepped down to term ${resp.term}",
+        None
+      )
+      Transition(
+        state.stepDown(resp.term),
+        stopEff ++ List(PersistHardState(resp.term, None), ResetElectionTimer)
+      )
+    else
+      (state, sender) match
+        case (l: Leader, Some(peerId)) if resp.term == l.term =>
+          l.pendingReads.get(resp.ctx) match
+            case Some(pending) =>
+              val acks = pending.acks + config.localId + peerId
+              val hasQuorum = clusterOpt match
+                case Some(cl) => cl.hasQuorum(acks)
+                case None     => acks.size > clusterSize / 2
+              if hasQuorum then
+                Transition.withEffect(
+                  l.copy(pendingReads = l.pendingReads - resp.ctx),
+                  ReadIndexReady(resp.ctx, pending.readIndex)
+                )
+              else
+                Transition.pure(
+                  l.copy(pendingReads =
+                    l.pendingReads.updated(resp.ctx, pending.copy(acks = acks))
+                  )
+                )
+            case None => Transition.pure(l)
+        case _ => Transition.pure(state)
+
+  /** One [[ReadIndexHeartbeatRequest]] per pending read per voter. */
+  private def readIndexProbeEffects(
+      l: Leader,
+      ctxs: List[String],
+      config: RaftConfig,
+      clusterOpt: Option[ClusterConfig]
+  ): List[Effect] =
+    ctxs.flatMap { ctx =>
+      val probe = ReadIndexHeartbeatRequest(l.term, config.localId, ctx)
+      clusterOpt match
+        case Some(cl) =>
+          val voters = cl.newVoters ++ cl.oldVoters.getOrElse(Set.empty)
+          (voters - config.localId).toList.sorted.map(SendMessage(_, probe))
+        case None => List(Broadcast(probe))
+    }
 
   /** Handle `RequestVoteRequest` (§5.2, §9.6 Pre-Vote, §6 Leader Stickiness,
     * §3.10 Leadership Transfer).
@@ -968,12 +1038,19 @@ object RaftLogic:
       getTermAt: Long => Option[Long],
       clusterOpt: Option[ClusterConfig]
   ): Transition =
-    val _ = clusterOpt
     state match
       case l: Leader =>
         val hbEffects =
           buildHeartbeatEffects(l, config, lastLogIndex, lastLogTerm, getTermAt)
-        Transition(l, hbEffects :+ ResetHeartbeatTimer)
+        // Re-probe so a lost probe or echo cannot strand a read.
+        // shortcut: one probe per pending read per voter per heartbeat, upgrade to etcd-style latest-ctx-acks-earlier if read concurrency grows.
+        val readProbes = readIndexProbeEffects(
+          l,
+          l.pendingReads.keys.toList.sorted,
+          config,
+          clusterOpt
+        )
+        Transition(l, hbEffects ++ readProbes :+ ResetHeartbeatTimer)
       case _ =>
         Transition.pure(state)
 
@@ -983,7 +1060,6 @@ object RaftLogic:
       req: ReadIndexRequest,
       config: RaftConfig,
       lastLogIndex: Long,
-      lastLogTerm: Long,
       clusterSize: Int,
       getTermAt: Long => Option[Long],
       clusterOpt: Option[ClusterConfig]
@@ -1019,16 +1095,10 @@ object RaftLogic:
             l.copy(pendingReads =
               l.pendingReads.updated(req.requestId, pending)
             )
-          val hbEffects = buildHeartbeatEffects(
-            l,
-            config,
-            lastLogIndex,
-            lastLogTerm,
-            getTermAt
-          )
           Transition(
             updatedLeader,
-            ConfirmLeadership(l.term, req.requestId) :: hbEffects
+            ConfirmLeadership(l.term, req.requestId) ::
+              readIndexProbeEffects(l, List(req.requestId), config, clusterOpt)
           )
 
       case f: Follower =>
