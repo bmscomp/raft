@@ -15,7 +15,7 @@ import cats.effect.{Async, Ref, Resource, Sync}
 import cats.effect.implicits.*
 import cats.effect.std.{AtomicCell, Dispatcher, Queue}
 import cats.syntax.all.*
-import com.google.protobuf.ByteString
+import com.google.protobuf.{ByteString, CodedOutputStream}
 import fs2.Stream
 import io.grpc.{
   Context,
@@ -198,22 +198,33 @@ class GrpcTransport[F[_]: Async](
         st <- cell.get
         _ <- st.peers.get(to) match
           case Some(address) =>
-            val envelope = WireEnvelope(
-              senderId = transportConfig.localId.value,
-              payloads = msgs.map(ByteString.copyFrom)
+            val envelopes = GrpcTransport.packEnvelopes(
+              transportConfig.localId.value,
+              msgs.map(ByteString.copyFrom),
+              config.maxMessageSize
             )
-            statsRef.update(s =>
-              s.copy(
-                envelopesSent = s.envelopesSent + 1L,
-                batchesSent = s.batchesSent + 1L
-              )
-            ) *>
-              sendWithRetry(to, address, envelope, attempt = 0, cell, statsRef)
-                .handleErrorWith { err =>
-                  logger.warn(
-                    s"gRPC batch delivery (${msgs.size} frames) to ${to.value}@$address failed: ${err.getMessage}"
+            envelopes
+              .traverse_ { envelope =>
+                statsRef.update(s =>
+                  s.copy(
+                    envelopesSent = s.envelopesSent + 1L,
+                    batchesSent = s.batchesSent + 1L
                   )
-                }
+                ) *>
+                  sendWithRetry(
+                    to,
+                    address,
+                    envelope,
+                    attempt = 0,
+                    cell,
+                    statsRef
+                  )
+              }
+              .handleErrorWith { err =>
+                logger.warn(
+                  s"gRPC batch delivery (${msgs.size} frames) to ${to.value}@$address failed: ${err.getMessage}"
+                )
+              }
           case None =>
             logger.warn(s"Unknown peer: ${to.value}")
       yield ()
@@ -286,11 +297,9 @@ class GrpcTransport[F[_]: Async](
               s.copy(backpressureRetries = s.backpressureRetries + 1L)
             ) *>
               F.raiseError(
-                Status.RESOURCE_EXHAUSTED
-                  .withDescription(
-                    s"Peer ${to.value} inbound queue saturated (WireAck accepted=false)"
-                  )
-                  .asRuntimeException()
+                GrpcTransport.PeerQueueFull(
+                  s"Peer ${to.value} inbound queue saturated (WireAck accepted=false)"
+                )
               )
       yield ()
 
@@ -400,6 +409,13 @@ object GrpcTransport:
   private val PeerIdsContextKey: Context.Key[Option[Set[String]]] =
     Context.keyWithDefault("raft-mtls-peer-ids", None)
 
+  /** A `WireAck(accepted = false)`: the peer's queue is full, so retry later.
+    */
+  private[grpc] final class PeerQueueFull(description: String)
+      extends StatusRuntimeException(
+        Status.RESOURCE_EXHAUSTED.withDescription(description)
+      )
+
   private[grpc] def transientStatusCode(err: Throwable): Option[Status.Code] =
     val codeOpt = err match
       case sre: StatusRuntimeException => Some(sre.getStatus.getCode)
@@ -408,8 +424,32 @@ object GrpcTransport:
     codeOpt.filter(c =>
       c == Status.Code.UNAVAILABLE ||
         c == Status.Code.DEADLINE_EXCEEDED ||
-        c == Status.Code.RESOURCE_EXHAUSTED
+        // gRPC's own RESOURCE_EXHAUSTED is an oversized message: a retry fails the same way
+        (c == Status.Code.RESOURCE_EXHAUSTED && err.isInstanceOf[PeerQueueFull])
     )
+
+  /** Groups frames, in order, into envelopes of at most `maxBytes` serialized
+    * bytes. A frame too large on its own still gets an envelope; the peer
+    * rejects it.
+    */
+  private[grpc] def packEnvelopes(
+      senderId: String,
+      frames: Seq[ByteString],
+      maxBytes: Int
+  ): Vector[WireEnvelope] =
+    val base = WireEnvelope(senderId = senderId).serializedSize
+    frames
+      .foldLeft(Vector.empty[(Int, Vector[ByteString])]) { (groups, frame) =>
+        val size = CodedOutputStream.computeBytesSize(
+          WireEnvelope.PAYLOADS_FIELD_NUMBER,
+          frame
+        )
+        groups.lastOption match
+          case Some((used, group)) if used + size <= maxBytes =>
+            groups.init :+ (used + size, group :+ frame)
+          case _ => groups :+ (base + size, Vector(frame))
+      }
+      .map((_, group) => WireEnvelope(senderId = senderId, payloads = group))
 
   /** Extract authenticated peer identities (`CN`, non-loopback `DNS` SANs, and
     * SPIFFE `URI` SANs) from a verified X.509 client certificate.
@@ -520,6 +560,13 @@ object GrpcTransport:
             statsRef
           )
           server <- Sync[F].blocking(startServer(grpcConfig, service))
+          _ <- logger
+            .warn(
+              "GrpcConfig.verifyPeerIdentity has no effect without tlsClientAuth: sender ids are not checked"
+            )
+            .whenA(
+              grpcConfig.useTls && grpcConfig.verifyPeerIdentity && !grpcConfig.tlsClientAuth
+            )
           _ <- logger.info(
             s"Started gRPC Raft server for ${transportConfig.localId.value} on ${grpcConfig.host}:${server.getPort}"
           )

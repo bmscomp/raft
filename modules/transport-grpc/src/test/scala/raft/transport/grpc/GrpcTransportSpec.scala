@@ -340,7 +340,7 @@ class GrpcTransportSpec extends AnyFlatSpec with Matchers:
       maxInboundQueueSize = 0
     )
     bad.isValid shouldBe false
-    bad.toEither.left.toOption.get.size shouldBe 10
+    bad.toEither.left.toOption.get.size shouldBe 11
 
     val good = GrpcConfig.validate(
       host = "127.0.0.1",
@@ -350,6 +350,20 @@ class GrpcTransportSpec extends AnyFlatSpec with Matchers:
       maxRetryBackoff = 50.millis
     )
     good.isValid shouldBe true
+  }
+
+  it should "reject verifyPeerIdentity under TLS without tlsClientAuth, where it would check nothing" in {
+    def tls(clientAuth: Boolean, verify: Boolean) = GrpcConfig.validate(
+      useTls = true,
+      tlsCertPath = Some("/c.pem"),
+      tlsKeyPath = Some("/k.pem"),
+      tlsClientAuth = clientAuth,
+      verifyPeerIdentity = verify
+    )
+    val errs = tls(clientAuth = false, verify = true).toEither.left.toOption.get
+    errs.map(_.toString).mkString should include("tlsClientAuth")
+    tls(clientAuth = true, verify = true).isValid shouldBe true
+    tls(clientAuth = false, verify = false).isValid shouldBe true
   }
 
   it should "pack sendBatch into a single WireEnvelope.payloads RPC and retry on WireAck(accepted = false) backpressure (FP7, ST4)" in {
@@ -425,6 +439,61 @@ class GrpcTransportSpec extends AnyFlatSpec with Matchers:
     }
 
     (batchTest *> backpressureTest).unsafeRunSync()
+  }
+
+  it should "split a batch that exceeds maxMessageSize and not retry a frame the peer rejects as too large" in {
+    val limit = 64 * 1024
+    val cfg = GrpcConfig(
+      host = "127.0.0.1",
+      port = 0,
+      maxMessageSize = limit,
+      // a retried oversized frame would take 5 x 2s, far past the timeout below
+      retryBackoff = 2.seconds,
+      maxRetryBackoff = 2.seconds
+    )
+    val test = (for
+      sender <- GrpcTransport.resource[IO](
+        cfg,
+        TransportConfig(n1, "127.0.0.1:0", Map.empty),
+        logger
+      )
+      receiver <- GrpcTransport.resource[IO](
+        cfg,
+        TransportConfig(n2, "127.0.0.1:0", Map.empty),
+        logger
+      )
+    yield (sender, receiver)).use { case (sender, receiver) =>
+      for
+        rAddr <- receiver.localAddress
+        _ <- sender.updatePeers(Map(n2 -> rAddr))
+        // each frame fits, all three together do not
+        frames = (1 to 3).map(i => Array.fill[Byte](30 * 1024)(i.toByte))
+        _ <- sender.sendBatch(n2, frames).timeout(5.seconds)
+        got <- receiver.receive.take(3).compile.toVector.timeout(5.seconds)
+        stats <- sender.transportStats
+        _ <- sender.send(n2, new Array[Byte](limit + 1)).timeout(5.seconds)
+      yield
+        got.map(_._2.head.toInt) shouldBe Vector(1, 2, 3)
+        stats.envelopesSent shouldBe 2L
+    }
+    test.unsafeRunSync()
+  }
+
+  it should "pack frames into envelopes that each fit maxMessageSize, in order" in {
+    val frames = (1 to 7).map(i =>
+      com.google.protobuf.ByteString
+        .copyFrom(Array.fill[Byte](i * 100)(i.toByte))
+    )
+    val envs = GrpcTransport.packEnvelopes("node-1", frames, 1000)
+    envs.flatMap(_.payloads) shouldBe frames
+    envs.foreach(_.serializedSize should be <= 1000)
+    envs.size should be > 1
+    // a frame larger than the limit still goes, alone; the peer decides
+    val big = com.google.protobuf.ByteString.copyFrom(new Array[Byte](2000))
+    GrpcTransport
+      .packEnvelopes("node-1", Seq(big), 1000)
+      .map(_.payloads) shouldBe
+      Vector(Seq(big))
   }
 
   it should "enforce mTLS X.509 client certificate identity against spoofed sender_id (ST4)" in {
@@ -612,9 +681,10 @@ class GrpcTransportSpec extends AnyFlatSpec with Matchers:
     GrpcTransport.transientStatusCode(
       Status.DEADLINE_EXCEEDED.asException()
     ) shouldBe Some(Status.Code.DEADLINE_EXCEEDED)
+    // gRPC's own RESOURCE_EXHAUSTED means "message too large": retrying cannot help
     GrpcTransport.transientStatusCode(
       Status.RESOURCE_EXHAUSTED.asRuntimeException()
-    ) shouldBe Some(Status.Code.RESOURCE_EXHAUSTED)
+    ) shouldBe None
     GrpcTransport.transientStatusCode(
       Status.PERMISSION_DENIED.asRuntimeException()
     ) shouldBe None
