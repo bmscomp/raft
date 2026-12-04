@@ -246,6 +246,7 @@ object RaftNode:
           mutex <- Mutex[F]
           stateRef <- Ref.of[F, NodeState](Follower(0L, None, None))
           clusterRef <- Ref.of[F, ClusterConfig](cluster)
+          appliedClusterRef <- Ref.of[F, ClusterConfig](cluster)
           shutdownRef <- SignallingRef.of[F, Boolean](false)
           msgQueue <- Queue.bounded[F, RaftMessage](config.maxInboundQueueSize)
           lastAppliedRef <- Ref.of[F, Long](0L)
@@ -289,7 +290,7 @@ object RaftNode:
               nodeId = config.localId,
               metrics = resolvedMetrics,
               logger = resolvedLogger,
-              clusterProvider = Some(clusterRef.get.map(Some(_))),
+              clusterProvider = Some(appliedClusterRef.get.map(Some(_))),
               onCompacted = Some { meta =>
                 latestSnapMetaRef.set(Some(meta)) *>
                   termRingRef.update(
@@ -331,6 +332,7 @@ object RaftNode:
           config = config,
           bootstrapCluster = cluster,
           clusterRef = clusterRef,
+          appliedClusterRef = appliedClusterRef,
           transport = transport,
           logStore = logStore,
           stableStore = stableStore,
@@ -414,6 +416,8 @@ private final class RaftNodeImpl[F[_]: Async, R](
     config: RaftConfig,
     bootstrapCluster: ClusterConfig,
     clusterRef: Ref[F, ClusterConfig],
+    // config as of lastApplied (clusterRef may hold an uncommitted one); snapshots record this
+    appliedClusterRef: Ref[F, ClusterConfig],
     transport: RaftTransport[F],
     logStore: LogStore[F],
     stableStore: StableStore[F],
@@ -762,9 +766,10 @@ private final class RaftNodeImpl[F[_]: Async, R](
     }
 
   private def runBatcherLoop: F[Unit] =
-    val step: F[Unit] =
+    // taken proposals are off the queue: shutdown must wait (<= maxWait + one append) for their replies to settle
+    val step: F[Unit] = F.uncancelable { poll =>
       for
-        first <- proposalQueue.take
+        first <- poll(proposalQueue.take)
         maxBatch = config.batching.maxSize
         readyNow <-
           if maxBatch > 1 then proposalQueue.tryTakeN(Some(maxBatch - 1))
@@ -777,8 +782,10 @@ private final class RaftNodeImpl[F[_]: Async, R](
             Clock[F].monotonic.flatMap { now =>
               collectMoreUntilDeadline(initial, now + config.batching.maxWait)
             }
-        _ <- flushQueuedBatch(batch)
+        outActions <- flushQueuedBatch(batch)
+        _ <- poll(dispatchOutbound(outActions))
       yield ()
+    }
 
     Stream
       .repeatEval(step)
@@ -818,9 +825,9 @@ private final class RaftNodeImpl[F[_]: Async, R](
 
   private def flushQueuedBatch(
       items: Vector[QueuedProposal[F, R]]
-  ): F[Unit] =
+  ): F[Vector[OutboundAction]] =
     items.filterA(it => it.cancelled.get.map(!_)).flatMap { activeItems =>
-      if activeItems.isEmpty then F.unit
+      if activeItems.isEmpty then F.pure(Vector.empty)
       else
         val commands = activeItems.map(_.payload)
         val commitWaiters = activeItems.zipWithIndex.collect {
@@ -835,19 +842,22 @@ private final class RaftNodeImpl[F[_]: Async, R](
           .attempt
           .flatMap {
             case Right((logIds, outActions)) =>
-              activeItems.zip(logIds).traverse_ { case (it, logId) =>
-                it.reply match
-                  case QueuedReply.LocalAppend(d) =>
-                    d.complete(Right(logId)).void
-                  case QueuedReply.CommitApplied(_) => F.unit
-              } *> dispatchOutbound(outActions)
+              activeItems
+                .zip(logIds)
+                .traverse_ { case (it, logId) =>
+                  it.reply match
+                    case QueuedReply.LocalAppend(d) =>
+                      d.complete(Right(logId)).void
+                    case QueuedReply.CommitApplied(_) => F.unit
+                }
+                .as(outActions)
             case Left(raftErr: RaftError) =>
-              activeItems.traverse_(_.reply.fail(raftErr))
+              activeItems.traverse_(_.reply.fail(raftErr)).as(Vector.empty)
             case Left(other) =>
               val dropErr = RaftError.ProposalDropped(
                 Option(other.getMessage).getOrElse("Batch append failed")
               )
-              activeItems.traverse_(_.reply.fail(dropErr))
+              activeItems.traverse_(_.reply.fail(dropErr)).as(Vector.empty)
           }
     }
 
@@ -1108,9 +1118,12 @@ private final class RaftNodeImpl[F[_]: Async, R](
       _ <- leaseUntilRef.set(Duration.Zero)
       _ <- peerLastAckRef.set(Map.empty)
       _ <- peerPendingSendsRef.set(Map.empty)
-      _ <- stateRef.update(s => Follower(s.term, None, None, s.commitIndex))
-      _ <- drainProposalQueue(RaftError.ProposalDropped("Node shutting down"))
-      _ <- failAllPending(RaftError.ProposalDropped("Node shutting down"))
+      // under the mutex, an in-flight append registers its waiters before they are failed
+      _ <- mutex.lock.surround(
+        stateRef.update(s => Follower(s.term, None, None, s.commitIndex)) *>
+          drainProposalQueue(RaftError.ProposalDropped("Node shutting down")) *>
+          failAllPending(RaftError.ProposalDropped("Node shutting down"))
+      )
     yield ()
 
   private def cleanupPendingSnapshot: F[Unit] =
@@ -1124,7 +1137,9 @@ private final class RaftNodeImpl[F[_]: Async, R](
         for
           _ <- stateMachine.restore(snap.data)
           _ <- lastAppliedRef.set(snap.lastIncludedIndex)
-          _ <- snap.config.traverse_(clusterRef.set)
+          _ <- snap.config.traverse_(c =>
+            clusterRef.set(c) *> appliedClusterRef.set(c)
+          )
           _ <- latestSnapMetaRef.set(
             Some(
               SnapshotMetadata(
@@ -1245,6 +1260,12 @@ private final class RaftNodeImpl[F[_]: Async, R](
       .interruptWhen(shutdownRef)
       .compile
       .drain
+      .handleErrorWith { err =>
+        // fail-stop: replica state is unknown; shutdown cancels this fiber, so run it on another
+        logger.error(err)(
+          s"Event loop of RAFT node ${config.localId.value} failed; shutting down"
+        ) *> supervisor.supervise(shutdown).void
+      }
 
   private def processEvent(
       senderOpt: Option[NodeId],
@@ -2132,9 +2153,13 @@ private final class RaftNodeImpl[F[_]: Async, R](
 
   private def enqueuePeerSend(to: NodeId, item: PeerSend): F[Unit] =
     if !config.parallelReplicationEnabled then
-      item match
+      // a lost message is normal in Raft; must not fail-stop the event loop
+      (item match
         case PeerSend.Single(m) => sendMessageWithMetrics(to, m)
         case PeerSend.Batch(ms) => transport.sendBatch(to, ms)
+      ).handleErrorWith { err =>
+        logger.debug(err)(s"Outbound send to ${to.value} failed")
+      }
     else
       peerMailboxesCell
         .evalModify { map =>
@@ -2315,7 +2340,7 @@ private final class RaftNodeImpl[F[_]: Async, R](
           _ <- logger.info(s"Snapshot requested at index=$lastApplied")
           termOpt <- termAtWithSnapshot(lastApplied)
           term = termOpt.getOrElse(0L)
-          cluster <- clusterRef.get
+          cluster <- appliedClusterRef.get
           data <- stateMachine.snapshot
           snapshot = Snapshot[F](lastApplied, term, data, Some(cluster))
           discardCut = math.max(
@@ -2498,7 +2523,9 @@ private final class RaftNodeImpl[F[_]: Async, R](
       _ <- compactionMgrOpt.traverse_(
         _.recordInstalledSnapshot(metadata.lastIncludedIndex)
       )
-      _ <- effectiveCfg.traverse_(clusterRef.set)
+      _ <- effectiveCfg.traverse_(c =>
+        clusterRef.set(c) *> appliedClusterRef.set(c)
+      )
       _ <- latestSnapMetaRef.set(
         Some(
           SnapshotMetadata(
@@ -2675,7 +2702,15 @@ private final class RaftNodeImpl[F[_]: Async, R](
       cluster <- clusterRef.get
       followers = cluster.allNodes - config.localId
       noOpIndex = lastLogIndex + 1L
-      noOpEntry = Log.noOp(noOpIndex, term)
+      lastApplied <- lastAppliedRef.get
+      // may be uncommitted if it came from an older release's snapshot; re-proposing is safe and its apply appends C_new
+      reproposeJoint <-
+        if cluster.isInJointConsensus then
+          hasPendingConfigAfter(lastApplied).map(!_)
+        else F.pure(false)
+      noOpEntry =
+        if reproposeJoint then Log.configuration(noOpIndex, term, cluster)
+        else Log.noOp(noOpIndex, term)
       _ <- logStore.append(Seq(noOpEntry))
       _ <- termRingRef.update(_.append(Seq(noOpEntry)))
       initProgress = followers.map { id =>
@@ -2722,7 +2757,8 @@ private final class RaftNodeImpl[F[_]: Async, R](
         stateMachine.apply(entry).map(r => (Some(r), None))
       case LogType.Configuration =>
         ClusterConfig.decodeBytes(entry.payload) match
-          case Right(cfg) => clusterRef.set(cfg).as((None, Some(cfg)))
+          // clusterRef already tracks the latest appended config; setting it here would regress it
+          case Right(cfg) => appliedClusterRef.set(cfg).as((None, Some(cfg)))
           case Left(_)    => F.pure((None, None))
       case LogType.NoOp =>
         F.pure((None, None))

@@ -16,7 +16,7 @@ import raft.impl.{
   InMemStableStore,
   InMemTransport
 }
-import raft.spi.{StateMachine, TimerService}
+import raft.spi.{RaftTransport, StateMachine, TimerService}
 import raft.state.*
 import raft.state.NodeState.*
 
@@ -27,7 +27,8 @@ object RuntimeClusterHarness:
 
   /** Deterministic key-value [[StateMachine]] supporting `PUT` (`k=v`), `DEL`
     * (`DEL:k`), and `CAS` (`CAS:k:expected:newVal`) commands, plus ordered
-    * applied-entry tracking and snapshot serialization.
+    * applied-entry tracking and snapshot serialization. A `FAIL:` command
+    * raises, simulating a state machine that throws on apply.
     */
   final class TestKvStateMachine private (
       mapRef: Ref[IO, Map[String, String]],
@@ -37,7 +38,11 @@ object RuntimeClusterHarness:
     def apply(log: Log): IO[Unit] =
       val raw = new String(log.data, StandardCharsets.UTF_8)
       val updateMap: IO[Unit] =
-        if raw.startsWith("DEL:") then
+        if raw.startsWith("FAIL:") then
+          IO.raiseError(
+            new IllegalStateException(s"State machine failed: $raw")
+          )
+        else if raw.startsWith("DEL:") then
           val key = raw.stripPrefix("DEL:")
           mapRef.update(_ - key)
         else if raw.startsWith("CAS:") then
@@ -253,13 +258,18 @@ object RuntimeClusterHarness:
     * @param deterministicSeed
     *   optional seed for deterministic `TimerService` jitter (e.g., under
     *   `TestControl`)
+    * @param transportFor
+    *   optional wrapper around each node's in-memory transport (e.g., to inject
+    *   send failures)
     */
   def clusterResource(
       allIds: List[NodeId],
       initialClusterFor: NodeId => ClusterConfig,
       configFor: NodeId => RaftConfig = id => fastConfig(id),
       autoStartIds: Option[Set[NodeId]] = None,
-      deterministicSeed: Option[Long] = None
+      deterministicSeed: Option[Long] = None,
+      transportFor: (NodeId, InMemTransport[IO]) => RaftTransport[IO] =
+        (_, t) => t
   ): Resource[IO, RunningCluster] =
     val startSet = autoStartIds.getOrElse(allIds.toSet)
     for
@@ -282,7 +292,7 @@ object RuntimeClusterHarness:
           node <- RaftNode[IO](
             config = configFor(id),
             cluster = initialClusterFor(id),
-            transport = transports(id),
+            transport = transportFor(id, transports(id)),
             logStore = logStore,
             stableStore = stableStore,
             stateMachine = sm,

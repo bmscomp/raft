@@ -2,12 +2,16 @@ package raft.integration
 
 import java.nio.charset.StandardCharsets
 
-import cats.effect.IO
+import cats.effect.{IO, Ref}
 import cats.effect.unsafe.implicits.global
 import cats.syntax.all.*
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
 
+import raft.impl.InMemTransport
+import raft.message.RaftMessage
+import raft.message.RaftMessage.AppendEntriesRequest
+import raft.spi.RaftTransport
 import raft.state.*
 import raft.state.NodeState.*
 
@@ -195,6 +199,95 @@ class RaftNodeJointConsensusSpec extends AnyFlatSpec with Matchers:
           )
         yield ()
       }
+
+    prog.unsafeRunSync()
+  }
+
+  it should "let a new leader finish a joint change whose C_new never left the old leader" in {
+    val initialIds = List(n1, n2, n3)
+    val allIds = List(n1, n2, n3, n4)
+    val threeVoterCfg = ClusterConfig(initialIds.toSet)
+    val fourVoterCfg = ClusterConfig(allIds.toSet)
+
+    def isCNew(e: Log): Boolean =
+      e.logType == LogType.Configuration &&
+        ClusterConfig.decodeBytes(e.payload).exists(!_.isInJointConsensus)
+
+    // strips C_new but keeps the AppendEntries, so followers still learn the joint commit
+    def withoutCNew(
+        dropCNew: Ref[IO, Boolean],
+        inner: InMemTransport[IO]
+    ): RaftTransport[IO] =
+      def strip(msg: RaftMessage): IO[RaftMessage] =
+        dropCNew.get.map {
+          case true =>
+            msg match
+              case ae: AppendEntriesRequest =>
+                ae.copy(entries = ae.entries.takeWhile(!isCNew(_)))
+              case other => other
+          case false => msg
+        }
+      new RaftTransport[IO]:
+        def send(to: NodeId, msg: RaftMessage): IO[Unit] =
+          strip(msg).flatMap(inner.send(to, _))
+        def sendBatch(to: NodeId, msgs: Seq[RaftMessage]): IO[Unit] =
+          msgs.traverse(strip).flatMap(inner.sendBatch(to, _))
+        def broadcast(msg: RaftMessage): IO[Unit] =
+          strip(msg).flatMap(inner.broadcast)
+        def receive = inner.receive
+        def localAddress: IO[String] = inner.localAddress
+        def shutdown: IO[Unit] = inner.shutdown
+
+    val prog = Ref.of[IO, Boolean](true).flatMap { dropCNew =>
+      RuntimeClusterHarness
+        .clusterResource(
+          allIds = allIds,
+          initialClusterFor = id =>
+            if initialIds.contains(id) then threeVoterCfg else fourVoterCfg,
+          autoStartIds = Some(initialIds.toSet),
+          transportFor = (_, t) => withoutCNew(dropCNew, t)
+        )
+        .use { cluster =>
+          for
+            leaderPair <- cluster.awaitLeader(initialIds)
+            (oldLeaderId, oldLeader) = leaderPair
+            survivors = allIds.filterNot(_ == oldLeaderId)
+            _ <- oldLeader.proposeAndCommit(utf8("pre=1"))
+            _ <- cluster.node(n4).start
+            // cannot complete: C_new never reaches a quorum under the old leader
+            _ <- oldLeader.proposeConfChange(fourVoterCfg).attempt.start
+
+            // old leader committed the joint entry and appended C_new; survivors applied the joint entry
+            _ <- cluster.awaitCondition(
+              for
+                leaderCfg <- oldLeader.getClusterConfig
+                leaderCommit <- oldLeader.getState.map(_.commitIndex)
+                commits <- survivors
+                  .traverse(id => cluster.node(id).getState.map(_.commitIndex))
+              yield leaderCfg == fourVoterCfg &&
+                commits.forall(_ >= leaderCommit)
+            )
+            survivorCfgs <- survivors.traverse(cluster.node(_).getClusterConfig)
+            _ = survivorCfgs.forall(_.isInJointConsensus) shouldBe true
+
+            _ <- cluster.isolateNode(oldLeaderId)
+            _ <- dropCNew.set(false)
+            newLeaderPair <- cluster.awaitLeaderExcluding(
+              excluded = oldLeaderId,
+              subset = allIds
+            )
+            (_, newLeader) = newLeaderPair
+
+            _ <- cluster.awaitCondition(
+              survivors.forallM(id =>
+                cluster.node(id).getClusterConfig.map(_ == fourVoterCfg)
+              )
+            )
+            _ <- newLeader.proposeAndCommit(utf8("post=1"))
+            _ <- newLeader.proposeConfChange(ClusterConfig(survivors.toSet))
+          yield ()
+        }
+    }
 
     prog.unsafeRunSync()
   }
