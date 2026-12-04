@@ -99,6 +99,15 @@ class JsonCodecSpec
     yield ReadIndexResponse(id, ok, ri),
     for
       t <- genNonNegLong
+      ldr <- genNodeId
+      ctx <- genHostileString
+    yield ReadIndexHeartbeatRequest(t, ldr, ctx),
+    for
+      t <- genNonNegLong
+      ctx <- genHostileString
+    yield ReadIndexHeartbeatResponse(t, ctx),
+    for
+      t <- genNonNegLong
       srv <- genNodeId
       lrn <- Gen.oneOf(true, false)
     yield AddServerRequest(t, srv, lrn),

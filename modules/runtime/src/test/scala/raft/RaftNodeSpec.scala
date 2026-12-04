@@ -20,6 +20,7 @@ import raft.impl.{
 import raft.message.RaftMessage.{
   AppendEntriesRequest,
   InstallSnapshotRequest,
+  ReadIndexHeartbeatRequest,
   RequestVoteRequest,
   TimeoutNowRequest
 }
@@ -152,7 +153,7 @@ class RaftNodeSpec extends AnyFlatSpec with Matchers:
     prog.unsafeRunSync()
   }
 
-  it should "drop AppendEntries, InstallSnapshot and TimeoutNow whose leaderId differs from the transport sender" in {
+  it should "drop AppendEntries, InstallSnapshot, TimeoutNow and ReadIndexHeartbeat whose leaderId differs from the transport sender" in {
     val n1 = NodeId("n1")
     val n2 = NodeId("n2")
     val n3 = NodeId("n3")
@@ -165,7 +166,8 @@ class RaftNodeSpec extends AnyFlatSpec with Matchers:
     val spoofed = List(
       AppendEntriesRequest(9L, n3, 0L, 0L, Nil, 0L),
       InstallSnapshotRequest(9L, n3, 5L, 9L, 0L, Bytes.empty, done = true),
-      TimeoutNowRequest(9L, n3)
+      TimeoutNowRequest(9L, n3),
+      ReadIndexHeartbeatRequest(9L, n3, "spoofed-read")
     )
 
     spoofed.foreach { msg =>

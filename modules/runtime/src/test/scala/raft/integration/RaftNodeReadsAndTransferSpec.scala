@@ -93,6 +93,36 @@ class RaftNodeReadsAndTransferSpec extends AnyFlatSpec with Matchers:
     prog.unsafeRunSync()
   }
 
+  it should "drop the leader's pending read when the caller cancels, so it is not re-probed forever" in {
+    val ids = List(n1, n2, n3)
+    val clusterCfg = ClusterConfig(ids.toSet)
+
+    val prog = RuntimeClusterHarness
+      .clusterResource(
+        ids,
+        _ => clusterCfg,
+        // Keep the isolated leader in Leader state so its pending reads stay observable.
+        configFor =
+          id => RuntimeClusterHarness.fastConfig(id, checkQuorumEnabled = false)
+      )
+      .use { cluster =>
+        for
+          leaderPair <- cluster.awaitLeader()
+          (leaderId, leader) = leaderPair
+          _ <- leader.proposeAndCommit(utf8("key=v1"))
+          _ <- cluster.isolateNode(leaderId)
+          timedOut <- leader.readIndex.timeout(300.millis).attempt
+          st <- leader.getState
+        yield
+          timedOut.isLeft shouldBe true
+          st match
+            case l: Leader => l.pendingReads shouldBe empty
+            case other     => fail(s"expected an isolated Leader, got $other")
+      }
+
+    prog.unsafeRunSync()
+  }
+
   "RaftNode.leaseRead" should "serve zero-RTT reads while lease holds and return None once partitioned past lease duration" in {
     val ids = List(n1, n2, n3)
     val clusterCfg = ClusterConfig(ids.toSet)

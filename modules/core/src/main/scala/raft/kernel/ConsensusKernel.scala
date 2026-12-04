@@ -424,7 +424,12 @@ object ConsensusKernel:
             pendingReads = l.pendingReads.updated(requestCtx, pending)
           )
           val withPending = st.copy(roleState = updatedLeader)
-          (bcastHeartbeat(withPending, config, storage), Right(()))
+          val probe =
+            ReadIndexHeartbeatRequest(l.term, config.localId, requestCtx)
+          (
+            broadcastToVoters(withPending, config, probe, prePersist = true),
+            Right(())
+          )
       case f: Follower =>
         (st, Left(RaftError.NotLeader(f.leaderId)))
       case _ =>
@@ -591,6 +596,12 @@ object ConsensusKernel:
           ),
           prePersist = true
         )
+
+      case req: ReadIndexHeartbeatRequest =>
+        handleReadIndexHeartbeat(st, from, req, config)
+
+      case resp: ReadIndexHeartbeatResponse =>
+        handleReadIndexHeartbeatResponse(st, from, resp, config, storage)
 
       case _: ReadIndexResponse | _: AddServerResponse |
           _: RemoveServerResponse =>
@@ -1031,7 +1042,20 @@ object ConsensusKernel:
     val peers =
       (st.tracker.config.allNodes - config.localId).toVector.sortBy(_.value)
     val lIdx = lastLogIndex(st, storage)
-    peers.foldLeft(st) { (cur, peer) =>
+    // Re-probe so a lost probe or echo cannot strand a read.
+    // shortcut: one probe per pending read per voter per heartbeat, upgrade to etcd-style latest-ctx-acks-earlier if read concurrency grows.
+    val withProbes = st.roleState match
+      case l: Leader =>
+        l.pendingReads.keys.toVector.sorted.foldLeft(st) { (cur, ctx) =>
+          broadcastToVoters(
+            cur,
+            config,
+            ReadIndexHeartbeatRequest(l.term, config.localId, ctx),
+            prePersist = true
+          )
+        }
+      case _ => st
+    peers.foldLeft(withProbes) { (cur, peer) =>
       val prOpt = cur.tracker.progress.get(peer)
       val prevIdx = math.min(prOpt.map(_.matched).getOrElse(0L), lIdx)
       val prevTerm = termAt(cur, storage, prevIdx).getOrElse(0L)
@@ -1379,6 +1403,89 @@ object ConsensusKernel:
 
         case _ => st
 
+  /** Recognise `leaderId` as leader of `term` (`term >= currentTerm`), keeping
+    * the vote only within the same term; log state is untouched.
+    */
+  private def followLeader(
+      st: KernelState,
+      config: RaftConfig,
+      term: Long,
+      leaderId: NodeId
+  ): KernelState =
+    val priorVote =
+      if term > st.currentTerm then None
+      else
+        st.roleState match
+          case f: Follower                                     => f.votedFor
+          case c: Candidate if c.votesReceived(config.localId) =>
+            Some(config.localId)
+          case _: Leader => Some(config.localId)
+          case _         => None
+
+    stepDownToFollower(
+      st,
+      config,
+      term,
+      votedFor = priorVote,
+      leader = Some(leaderId)
+    )
+
+  /** Leadership probe for a pending read (§6.4): a same-term leader stays
+    * silent, since an echo would count as an ack.
+    */
+  private def handleReadIndexHeartbeat(
+      st: KernelState,
+      from: NodeId,
+      req: ReadIndexHeartbeatRequest,
+      config: RaftConfig
+  ): KernelState =
+    if req.term < st.currentTerm then
+      enqueueMessage(
+        st,
+        config,
+        from,
+        ReadIndexHeartbeatResponse(st.currentTerm, req.ctx),
+        prePersist = true
+      )
+    else if req.term == st.currentTerm && st.roleState.isLeader then st
+    else
+      enqueueMessage(
+        followLeader(st, config, req.term, req.leaderId),
+        config,
+        from,
+        ReadIndexHeartbeatResponse(req.term, req.ctx),
+        prePersist = true
+      )
+
+  private def handleReadIndexHeartbeatResponse(
+      st: KernelState,
+      from: NodeId,
+      resp: ReadIndexHeartbeatResponse,
+      config: RaftConfig,
+      storage: RaftStorage
+  ): KernelState =
+    if resp.term > st.currentTerm then
+      stepDownToFollower(st, config, resp.term, votedFor = None, leader = None)
+    else
+      st.roleState match
+        case l: Leader if resp.term == l.term =>
+          l.pendingReads.get(resp.ctx) match
+            case Some(pending) =>
+              val acked = l.copy(pendingReads =
+                l.pendingReads.updated(
+                  resp.ctx,
+                  pending.copy(acks = pending.acks + from)
+                )
+              )
+              resolveLeaderReads(
+                st.copy(roleState = acked),
+                acked,
+                config,
+                storage
+              )
+            case None => st
+        case _ => st
+
   private def handleAppendEntries(
       st: KernelState,
       from: NodeId,
@@ -1397,23 +1504,7 @@ object ConsensusKernel:
         prePersist = true
       )
     else
-      val priorVote =
-        if req.term > st.currentTerm then None
-        else
-          st.roleState match
-            case f: Follower                                     => f.votedFor
-            case c: Candidate if c.votesReceived(config.localId) =>
-              Some(config.localId)
-            case _: Leader => Some(config.localId)
-            case _         => None
-
-      val st1 = stepDownToFollower(
-        st,
-        config,
-        req.term,
-        votedFor = priorVote,
-        leader = Some(req.leaderId)
-      )
+      val st1 = followLeader(st, config, req.term, req.leaderId)
 
       if req.prevLogIndex < st1.commitIndex &&
         (req.prevLogIndex + req.entries.size.toLong) <= st1.commitIndex
@@ -1640,18 +1731,13 @@ object ConsensusKernel:
               stActive.copy(tracker = nextTracker),
               config
             )
-            val stReads = stSynced.roleState match
-              case curL: Leader =>
-                resolveLeaderReads(stSynced, curL, from, config, storage)
-              case _ => stSynced
-
             val stCommitted =
               if advanced then
-                stReads.roleState match
+                stSynced.roleState match
                   case curL: Leader =>
-                    maybeAdvanceLeaderCommit(stReads, curL, config, storage)
-                  case _ => stReads
-              else stReads
+                    maybeAdvanceLeaderCommit(stSynced, curL, config, storage)
+                  case _ => stSynced
+              else stSynced
 
             stCommitted.roleState match
               case lAfter: Leader =>
@@ -1801,13 +1887,12 @@ object ConsensusKernel:
 
       stAfterCfgs.roleState match
         case lNow: Leader if lNow.pendingReads.nonEmpty =>
-          resolveLeaderReads(stAfterCfgs, lNow, config.localId, config, storage)
+          resolveLeaderReads(stAfterCfgs, lNow, config, storage)
         case _ => stAfterCfgs
 
   private def resolveLeaderReads(
       st: KernelState,
       leader: Leader,
-      ackFrom: NodeId,
       config: RaftConfig,
       storage: RaftStorage
   ): KernelState =
@@ -1818,7 +1903,7 @@ object ConsensusKernel:
         leader.pendingReads.foldLeft(
           (Map.empty[String, PendingRead], Vector.empty[ReadState])
         ) { case ((remAcc, rsAcc), (ctx, pending)) =>
-          val acks = pending.acks + config.localId + ackFrom
+          val acks = pending.acks + config.localId
           if st.tracker.config.hasQuorum(acks) && readyInTerm then
             val effectiveReadIdx = math.max(pending.readIndex, st.commitIndex)
             (remAcc, rsAcc :+ ReadState(effectiveReadIdx, ctx))

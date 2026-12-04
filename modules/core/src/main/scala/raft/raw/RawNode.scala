@@ -84,7 +84,11 @@ final class RawNode(
     cell.set(next)
     res
 
-  /** Request a linearizable read index (`ReadIndex` / `LeaseRead` §6.4). */
+  /** Request a linearizable read index (`ReadIndex` / `LeaseRead` §6.4).
+    * `requestCtx` goes on the wire as the leadership-probe ctx, so it must be
+    * unique per leader term: a reused ctx can be confirmed by a delayed echo of
+    * an earlier probe.
+    */
   def readIndex(requestCtx: String): Either[RaftError, Unit] =
     val (next, res) =
       ConsensusKernel.readIndex(cell.get(), requestCtx, config, storage)

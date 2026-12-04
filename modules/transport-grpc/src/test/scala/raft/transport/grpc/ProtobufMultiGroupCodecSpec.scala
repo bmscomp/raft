@@ -117,6 +117,15 @@ class ProtobufMultiGroupCodecSpec
     yield ReadIndexResponse(reqId, ok, idx),
     for
       term <- nonNegLongGen
+      leader <- nodeIdGen
+      ctx <- Gen.alphaNumStr
+    yield ReadIndexHeartbeatRequest(term, leader, ctx),
+    for
+      term <- nonNegLongGen
+      ctx <- Gen.alphaNumStr
+    yield ReadIndexHeartbeatResponse(term, ctx),
+    for
+      term <- nonNegLongGen
       srv <- nodeIdGen
       lrn <- Arbitrary.arbitrary[Boolean]
     yield AddServerRequest(term, srv, lrn),

@@ -117,6 +117,15 @@ class JsonCodecPropertySpec
     yield ReadIndexResponse(reqId, ok, idx),
     for
       term <- nonNegLongGen
+      leader <- nonEmptyNodeIdGen
+      ctx <- trickyStringGen
+    yield ReadIndexHeartbeatRequest(term, leader, ctx),
+    for
+      term <- nonNegLongGen
+      ctx <- trickyStringGen
+    yield ReadIndexHeartbeatResponse(term, ctx),
+    for
+      term <- nonNegLongGen
       srv <- nonEmptyNodeIdGen
       lrn <- Arbitrary.arbitrary[Boolean]
     yield AddServerRequest(term, srv, lrn),
@@ -146,7 +155,7 @@ class JsonCodecPropertySpec
     decoded shouldBe Right(expected)
 
   "JsonCodec property round-trips" - {
-    "should losslessly round-trip all 17 RaftMessage variants across tricky UTF-8, control chars, and binary payloads" in {
+    "should losslessly round-trip all 19 RaftMessage variants across tricky UTF-8, control chars, and binary payloads" in {
       val eitherCodec = MessageCodec.either(JsonCodec)
 
       forAll(raftMessageGen) { msg =>

@@ -39,6 +39,8 @@ message RaftWirePayload {
     RemoveServerRequest remove_server_req = 13;
     RemoveServerResponse remove_server_resp = 14;
     TimerTick timer_tick = 15;
+    ReadIndexHeartbeatRequest read_index_hb_req = 16;
+    ReadIndexHeartbeatResponse read_index_hb_resp = 17;
   }
 }
 
@@ -110,6 +112,17 @@ message ReadIndexResponse {
   string request_id = 1;
   bool success = 2;
   int64 read_index = 3;
+}
+
+message ReadIndexHeartbeatRequest {
+  int64 term = 1;
+  string leader_id = 2;
+  string ctx = 3;
+}
+
+message ReadIndexHeartbeatResponse {
+  int64 term = 1;
+  string ctx = 2;
 }
 
 message AddServerRequest {
