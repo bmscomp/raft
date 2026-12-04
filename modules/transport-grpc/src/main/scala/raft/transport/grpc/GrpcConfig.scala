@@ -198,6 +198,13 @@ object GrpcConfig:
               "GrpcConfig.tlsKeyPath",
               "tlsKeyPath is required when useTls is true"
             )
+          ),
+          Validated.check(
+            tlsClientAuth || !verifyPeerIdentity,
+            ConfigError.InvalidField(
+              "GrpcConfig.tlsClientAuth",
+              "verifyPeerIdentity needs tlsClientAuth = true: without client certificates there is no identity to check (or set verifyPeerIdentity = false)"
+            )
           )
         )
       else Nil
