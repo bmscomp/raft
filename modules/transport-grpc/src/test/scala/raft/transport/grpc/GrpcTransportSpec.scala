@@ -408,7 +408,10 @@ class GrpcTransportSpec extends AnyFlatSpec with Matchers:
         secondFiber <- sender
           .send(n2, "second".getBytes(StandardCharsets.UTF_8))
           .start
-        _ <- IO.sleep(70.millis)
+        // drain only after "second" was rejected once; a fixed sleep raced on slow CI
+        _ <- (IO.sleep(5.millis) *> sender.transportStats)
+          .iterateUntil(_.backpressureRetries >= 1L)
+          .timeout(5.seconds)
         firstGot <- tinyReceiver.receive.head.compile.lastOrError
           .timeout(5.seconds)
         _ <- secondFiber.joinWithNever
