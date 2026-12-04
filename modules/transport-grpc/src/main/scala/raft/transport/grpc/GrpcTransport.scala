@@ -589,10 +589,19 @@ object GrpcTransport:
         coalescing = coalescing
       )
       _ <- raw.receive
-        .evalMap { case (_, bytes) =>
+        .evalMap { case (sender, bytes) =>
           ProtobufMultiGroupCodec.decode(bytes) match
-            case Right(envs) => mg.dispatchBatch(envs)
-            case Left(err)   =>
+            case Right(envs) =>
+              // envelope.from is self-declared; only the transport sender is authenticated
+              val (ok, spoofed) = envs.partition(_.from == sender)
+              val warnEff =
+                if spoofed.isEmpty then Async[F].unit
+                else
+                  logger.warn(
+                    s"Dropping ${spoofed.size} spoofed Multi-Raft envelope(s) on ${transportConfig.localId.value}: from=${spoofed.map(_.from.value).distinct.mkString(",")} != sender=${sender.value}"
+                  )
+              warnEff *> mg.dispatchBatch(ok)
+            case Left(err) =>
               logger.warn(
                 s"Dropping malformed Multi-Raft frame on ${transportConfig.localId.value}: ${err.message}"
               )

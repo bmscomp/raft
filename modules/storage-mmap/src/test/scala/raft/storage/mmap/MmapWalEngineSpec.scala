@@ -535,6 +535,52 @@ class MmapWalEngineSpec extends StorageEngineSpec:
       test
     }
 
+    "should ignore a stale index checkpoint referencing segments deleted by an interrupted discardBefore" in {
+      def idx(i: Long) = raft.state.LogIndex.unsafeFrom(i)
+      val test = for
+        tmpDir <- IO(Files.createTempDirectory("raft-wal-stale-ckpt-"))
+        ckptPath = tmpDir.resolve("index.ckpt")
+        engine1 <- MmapWalEngine.open[IO](tmpDir, segmentSize = 256L)
+        _ <- engine1.appendEntries(
+          (1L to 25L).map(i =>
+            raft.state.Log.command(i, 1L, s"entry-$i".getBytes("UTF-8"))
+          )
+        )
+        // Checkpoint whose entries still live in segment-000001/000002
+        _ <- engine1.discardBefore(idx(3))
+        staleCkpt <- IO(Files.readAllBytes(ckptPath))
+        _ <- engine1.discardBefore(idx(15))
+        _ <- engine1.close
+        // Crash state: obsolete segments deleted, old checkpoint not yet replaced
+        _ <- IO(Files.write(ckptPath, staleCkpt))
+
+        engine2 <- MmapWalEngine.open[IO](tmpDir, segmentSize = 256L)
+        recoveredCkpt <- IO(
+          WalIndexState.deserializeChecked(Files.readAllBytes(ckptPath))
+        )
+        last2 <- engine2.lastLogIndex
+        range2 <- engine2.readRange(idx(1), last2)
+        singles2 <- (1L to 25L).toList.traverse(i => engine2.readEntry(idx(i)))
+        _ <- engine2.truncateFrom(idx(5))
+        lastTruncated <- engine2.lastLogIndex
+        rangeTruncated <- engine2.readRange(idx(1), idx(25))
+        _ <- engine2.close
+
+        engine3 <- MmapWalEngine.open[IO](tmpDir, segmentSize = 256L)
+        lastReopened <- engine3.lastLogIndex
+        rangeReopened <- engine3.readRange(idx(1), idx(25))
+        _ <- engine3.close
+        _ <- IO(deleteRecursive(tmpDir))
+      yield
+        // the stale checkpoint (firstIndex 3) must be replaced by one matching the surviving segments
+        recoveredCkpt.map(_.firstIndex) shouldBe Right(range2.head.index)
+        range2.map(_.index) shouldBe singles2.flatten.map(_.index).toVector
+        range2.lastOption.map(_.index) shouldBe Some(last2.value)
+        lastReopened shouldBe lastTruncated
+        rangeReopened.map(_.index) shouldBe rangeTruncated.map(_.index)
+      test
+    }
+
     "should sort snapshot indices numerically across the 1,000,000 boundary and read legacy 6-digit files" in {
       val test = for
         tmpDir <- IO(Files.createTempDirectory("raft-wal-snap-million-"))

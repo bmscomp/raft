@@ -438,4 +438,58 @@ class ProtobufMultiGroupCodecSpec
 
       prog.unsafeRunSync()
     }
+
+    "should drop envelopes whose from differs from the authenticated transport sender" in {
+      val gCfg = GrpcConfig(host = "127.0.0.1", port = 0)
+      val n3 = NodeId("node-3")
+      val gA = GroupId("shard-A")
+      val legit = RequestVoteRequest(7L, n1, 0L, 0L)
+      val beat = AppendEntriesRequest(9L, n3, 0L, 0L, Seq.empty, 0L)
+
+      val prog = (for
+        pair1 <- GrpcTransport.multiGroupResource[IO](
+          gCfg,
+          TransportConfig(n1, "127.0.0.1:0", Map.empty)
+        )
+        pair2 <- GrpcTransport.multiGroupResource[IO](
+          gCfg,
+          TransportConfig(n2, "127.0.0.1:0", Map.empty)
+        )
+        (grpc1, _) = pair1
+        (grpc2, mg2) = pair2
+        addr2 <- cats.effect.Resource.eval(grpc2.localAddress)
+        _ <- cats.effect.Resource.eval(grpc1.updatePeers(Map(n2 -> addr2)))
+      yield (grpc1, mg2)).use { case (grpc1, mg2) =>
+        for
+          tp2A <- mg2.registerGroup(gA)
+          // node-1 frames claiming to come from node-3: single + coalesced heartbeat batch
+          _ <- grpc1.send(
+            n2,
+            ProtobufMultiGroupCodec.encode(
+              GroupEnvelope(
+                gA,
+                n3,
+                RequestVoteRequest(7L, n3, 0L, 0L),
+                Some(n2)
+              )
+            )
+          )
+          _ <- grpc1.send(
+            n2,
+            ProtobufMultiGroupCodec.encodeBatch(
+              Vector.fill(2)(GroupEnvelope(gA, n3, beat, Some(n2)))
+            )
+          )
+          _ <- grpc1.send(
+            n2,
+            ProtobufMultiGroupCodec.encode(
+              GroupEnvelope(gA, n1, legit, Some(n2))
+            )
+          )
+          recv <- tp2A.receive.interruptAfter(1.second).compile.toVector
+        yield recv shouldBe Vector(n1 -> legit)
+      }
+
+      prog.unsafeRunSync()
+    }
   }
