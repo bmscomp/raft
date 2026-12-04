@@ -120,6 +120,20 @@ object ProtobufMessageCodec extends SimpleMessageCodec[Array[Byte]]:
           )
         )
 
+      case m: RaftMessage.ReadIndexHeartbeatRequest =>
+        pb.RaftWirePayload.Message.ReadIndexHbReq(
+          pb.ReadIndexHeartbeatRequest(
+            term = m.term,
+            leaderId = m.leaderId.value,
+            ctx = m.ctx
+          )
+        )
+
+      case m: RaftMessage.ReadIndexHeartbeatResponse =>
+        pb.RaftWirePayload.Message.ReadIndexHbResp(
+          pb.ReadIndexHeartbeatResponse(term = m.term, ctx = m.ctx)
+        )
+
       case m: RaftMessage.AddServerRequest =>
         pb.RaftWirePayload.Message.AddServerReq(
           pb.AddServerRequest(
@@ -291,6 +305,20 @@ object ProtobufMessageCodec extends SimpleMessageCodec[Array[Byte]]:
             success = m.success,
             readIndex = m.readIndex
           )
+        )
+
+      case pb.RaftWirePayload.Message.ReadIndexHbReq(m) =>
+        Right(
+          RaftMessage.ReadIndexHeartbeatRequest(
+            term = m.term,
+            leaderId = NodeId(m.leaderId),
+            ctx = m.ctx
+          )
+        )
+
+      case pb.RaftWirePayload.Message.ReadIndexHbResp(m) =>
+        Right(
+          RaftMessage.ReadIndexHeartbeatResponse(term = m.term, ctx = m.ctx)
         )
 
       case pb.RaftWirePayload.Message.AddServerReq(m) =>

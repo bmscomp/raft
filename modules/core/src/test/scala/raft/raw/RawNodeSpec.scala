@@ -3,6 +3,11 @@ package raft.raw
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
 import raft.logic.ProgressState
+import raft.message.RaftMessage.{
+  AppendEntriesResponse,
+  ReadIndexHeartbeatRequest,
+  ReadIndexHeartbeatResponse
+}
 import raft.state.*
 import raft.state.NodeState.*
 
@@ -292,6 +297,90 @@ class RawNodeSpec extends AnyFlatSpec with Matchers:
     val (leaseMsgs, _, leaseReads) = drainNode(leaseLeader, leaseStore)
     leaseMsgs shouldBe empty
     leaseReads shouldBe Vector(ReadState(1L, "lease-fast-1"))
+  }
+
+  it should "not confirm ReadIndex from stale AppendEntries acks and re-send lost read probes on heartbeat" in {
+    val cluster = ClusterConfig(Set(n1, n2, n3))
+    val nodes = Map(
+      n1 -> mkNode(n1, cluster, seed = 7L),
+      n2 -> mkNode(n2, cluster, seed = 8L),
+      n3 -> mkNode(n3, cluster, seed = 9L)
+    )
+
+    electLeader(nodes)
+
+    val (leaderId, (leaderRaw, leaderStore)) =
+      nodes.find(_._2._1.state.isInstanceOf[Leader]).get
+
+    leaderRaw.propose("v1".getBytes) shouldBe Right(2L)
+    val _ = pumpCluster(nodes)
+
+    leaderRaw.readIndex("read-stale-1") shouldBe Right(())
+    // Everything the leader sends for this read is lost.
+    val (_, _, early) = drainNode(leaderRaw, leaderStore)
+    early shouldBe empty
+
+    // Successful heartbeat acks that left the followers before the read existed.
+    (nodes.keySet - leaderId).toSeq.sortBy(_.value).foreach { peer =>
+      leaderRaw.step(
+        peer,
+        AppendEntriesResponse(leaderRaw.currentTerm, success = true, 2L)
+      )
+    }
+    val (_, _, afterStale) = drainNode(leaderRaw, leaderStore)
+    afterStale.map(_.requestCtx) should not contain "read-stale-1"
+
+    // The next heartbeat re-sends the probe; matching echoes confirm the read.
+    (1 to 3).foreach(_ => leaderRaw.tick())
+    val (_, readsMap) = pumpCluster(nodes)
+    readsMap(leaderId) should contain(ReadState(2L, "read-stale-1"))
+  }
+
+  it should "never serve a deposed leader's read: stale probes get the newer term, which steps the leader down" in {
+    val cluster = ClusterConfig(Set(n1, n2, n3))
+    val nodes = Map(
+      n1 -> mkNode(n1, cluster, seed = 7L),
+      n2 -> mkNode(n2, cluster, seed = 8L),
+      n3 -> mkNode(n3, cluster, seed = 9L)
+    )
+    electLeader(nodes)
+
+    val (leaderId, (leaderRaw, leaderStore)) =
+      nodes.find(_._2._1.state.isInstanceOf[Leader]).get
+    val followers = (nodes.keySet - leaderId).toVector.sortBy(_.value)
+    val (f1, f2) = (followers(0), followers(1))
+    val term = leaderRaw.currentTerm
+
+    leaderRaw.readIndex("read-deposed") shouldBe Right(())
+    val (probes, _, _) = drainNode(leaderRaw, leaderStore)
+    val probeToF1 = probes.find(_.to == f1).get.message
+
+    // A same-term leader stays silent: an echo would count as an ack.
+    leaderRaw.step(f1, ReadIndexHeartbeatRequest(term, f1, "foreign"))
+    drainNode(leaderRaw, leaderStore)._1 shouldBe empty
+
+    // Unknown-ctx and lower-term echoes are ignored.
+    leaderRaw.step(f1, ReadIndexHeartbeatResponse(term, "unknown"))
+    leaderRaw.step(f2, ReadIndexHeartbeatResponse(term - 1, "read-deposed"))
+    drainNode(leaderRaw, leaderStore)._3 shouldBe empty
+    leaderRaw.state shouldBe a[Leader]
+
+    // f1 has moved on to a newer leader f2.
+    val (f1Raw, f1Store) = nodes(f1)
+    f1Raw.step(f2, ReadIndexHeartbeatRequest(term + 1, f2, "newer"))
+    val _ = drainNode(f1Raw, f1Store)
+    f1Raw.currentTerm shouldBe term + 1
+
+    // The deposed leader's probe is answered with f1's term, not the probe's.
+    f1Raw.step(leaderId, probeToF1)
+    val echo = drainNode(f1Raw, f1Store)._1.find(_.to == leaderId).get.message
+    echo shouldBe ReadIndexHeartbeatResponse(term + 1, "read-deposed")
+
+    leaderRaw.step(f1, echo)
+    drainNode(leaderRaw, leaderStore)._3.map(_.requestCtx) should not contain
+      "read-deposed"
+    leaderRaw.state shouldBe a[Follower]
+    leaderRaw.currentTerm shouldBe term + 1
   }
 
   it should "transfer leadership cleanly to a target voter via TimeoutNow" in {

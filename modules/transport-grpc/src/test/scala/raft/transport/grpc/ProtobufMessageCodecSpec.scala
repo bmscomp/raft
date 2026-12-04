@@ -106,6 +106,15 @@ class ProtobufMessageCodecSpec
     yield ReadIndexResponse(reqId, ok, idx),
     for
       term <- nonNegLongGen
+      leader <- nodeIdGen
+      ctx <- Gen.alphaNumStr
+    yield ReadIndexHeartbeatRequest(term, leader, ctx),
+    for
+      term <- nonNegLongGen
+      ctx <- Gen.alphaNumStr
+    yield ReadIndexHeartbeatResponse(term, ctx),
+    for
+      term <- nonNegLongGen
       srv <- nodeIdGen
       lrn <- Arbitrary.arbitrary[Boolean]
     yield AddServerRequest(term, srv, lrn),
@@ -219,6 +228,8 @@ class ProtobufMessageCodecSpec
           success = true,
           readIndex = 42L
         ),
+        ReadIndexHeartbeatRequest(term = 8L, leaderId = n1, ctx = "req-uuid-1"),
+        ReadIndexHeartbeatResponse(term = 8L, ctx = "req-uuid-1"),
         AddServerRequest(term = 8L, newServer = n2, isLearner = true),
         AddServerResponse(term = 8L, success = true, leaderHint = Some(n1)),
         AddServerResponse(term = 8L, success = false, leaderHint = None),

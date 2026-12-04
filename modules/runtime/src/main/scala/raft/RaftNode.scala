@@ -124,7 +124,9 @@ trait RaftNode[F[_], R]:
 
   /** Confirm leadership with a voting quorum (§6.4 `ReadIndex`) and suspend
     * until `lastApplied >= confirmedCommitIndex`, returning the linearizable
-    * read index.
+    * read index. It has no internal timeout: bound it (cancelling drops the
+    * pending read), since it cannot complete until a voting quorum runs a
+    * version that answers `ReadIndexHeartbeatRequest`.
     */
   def readIndex: F[Long]
 
@@ -886,7 +888,16 @@ private final class RaftNodeImpl[F[_]: Async, R](
         .flatMap { case (reqId, waiter, outActions) =>
           dispatchOutbound(outActions) *>
             poll(waiter.get)
-              .onCancel(pendingReadsRef.update(_ - reqId))
+              .onCancel(
+                // The leader re-probes a pending read every heartbeat until it resolves; drop it too.
+                mutex.lock.surround(
+                  pendingReadsRef.update(_ - reqId) *> stateRef.update {
+                    case l: Leader =>
+                      l.copy(pendingReads = l.pendingReads - reqId)
+                    case other => other
+                  }
+                )
+              )
               .flatMap(F.fromEither)
         }
     }
@@ -1239,11 +1250,12 @@ private final class RaftNodeImpl[F[_]: Async, R](
   private def runEventLoop: F[Unit] =
     val networkStream = transport.receive.evalMap { case (from, msg) =>
       val claimed = msg match
-        case m: RequestVoteRequest     => m.candidateId
-        case m: AppendEntriesRequest   => m.leaderId
-        case m: InstallSnapshotRequest => m.leaderId
-        case m: TimeoutNowRequest      => m.leaderId
-        case _                         => from
+        case m: RequestVoteRequest        => m.candidateId
+        case m: AppendEntriesRequest      => m.leaderId
+        case m: InstallSnapshotRequest    => m.leaderId
+        case m: TimeoutNowRequest         => m.leaderId
+        case m: ReadIndexHeartbeatRequest => m.leaderId
+        case _                            => from
       // a peer must not vote-request or lead in another node's name
       if claimed == from then processEvent(Some(from), msg)
       else

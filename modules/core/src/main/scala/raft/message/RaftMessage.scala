@@ -122,6 +122,22 @@ object RaftMessage:
       readIndex: Long
   ) extends RaftMessage
 
+  /** Leader-to-voter leadership probe for one pending `ReadIndex` read (§6.4).
+    * `ctx` is the read's request id: only echoes of probes sent after the read
+    * was registered can confirm it, so delayed heartbeat acks cannot.
+    */
+  final case class ReadIndexHeartbeatRequest(
+      term: Long,
+      leaderId: NodeId,
+      ctx: String
+  ) extends RaftMessage
+
+  /** Response to [[ReadIndexHeartbeatRequest]] echoing its `ctx`. */
+  final case class ReadIndexHeartbeatResponse(
+      term: Long,
+      ctx: String
+  ) extends RaftMessage
+
   /** Request to add a server (`Voter` or `Learner`) to the cluster (§6). */
   final case class AddServerRequest(
       term: Long,
@@ -160,20 +176,22 @@ object RaftMessage:
 
   extension (msg: RaftMessage)
     def term: Option[Long] = msg match
-      case m: AppendEntriesRequest      => Some(m.term)
-      case m: AppendEntriesResponse     => Some(m.term)
-      case m: RequestVoteRequest        => Some(m.term)
-      case m: RequestVoteResponse       => Some(m.term)
-      case m: InstallSnapshotRequest    => Some(m.term)
-      case m: InstallSnapshotResponse   => Some(m.term)
-      case m: TransferLeadershipRequest => Some(m.term)
-      case m: TimeoutNowRequest         => Some(m.term)
-      case m: AddServerRequest          => Some(m.term)
-      case m: AddServerResponse         => Some(m.term)
-      case m: RemoveServerRequest       => Some(m.term)
-      case m: RemoveServerResponse      => Some(m.term)
-      case _: ReadIndexRequest          => None
-      case _: ReadIndexResponse         => None
-      case ElectionTimeout              => None
-      case HeartbeatTimeout             => None
-      case CheckQuorumTimeout           => None
+      case m: AppendEntriesRequest       => Some(m.term)
+      case m: AppendEntriesResponse      => Some(m.term)
+      case m: RequestVoteRequest         => Some(m.term)
+      case m: RequestVoteResponse        => Some(m.term)
+      case m: InstallSnapshotRequest     => Some(m.term)
+      case m: InstallSnapshotResponse    => Some(m.term)
+      case m: TransferLeadershipRequest  => Some(m.term)
+      case m: TimeoutNowRequest          => Some(m.term)
+      case m: AddServerRequest           => Some(m.term)
+      case m: AddServerResponse          => Some(m.term)
+      case m: RemoveServerRequest        => Some(m.term)
+      case m: RemoveServerResponse       => Some(m.term)
+      case m: ReadIndexHeartbeatRequest  => Some(m.term)
+      case m: ReadIndexHeartbeatResponse => Some(m.term)
+      case _: ReadIndexRequest           => None
+      case _: ReadIndexResponse          => None
+      case ElectionTimeout               => None
+      case HeartbeatTimeout              => None
+      case CheckQuorumTimeout            => None
