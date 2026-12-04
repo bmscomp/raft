@@ -123,7 +123,7 @@ class MmapWalEngine[F[_]: Async] private (
     for
       _ <- F.delay(oldLease.segment.force())
       newSeg <- F.delay(
-        MmapSegment.create(segmentPath(newId), nextFirstIdx, allocBytes)
+        createSegment(segmentPath(newId), nextFirstIdx, allocBytes)
       )
       newLease <- SegmentLease.create[F](newId, newSeg)
       _ <- stateRef.set(
@@ -202,8 +202,7 @@ class MmapWalEngine[F[_]: Async] private (
               val newId = st.nextSegmentId
               for
                 newSeg <- F.delay(
-                  MmapSegment
-                    .create(segmentPath(newId), index.value, segmentSize)
+                  createSegment(segmentPath(newId), index.value, segmentSize)
                 )
                 newLease <- SegmentLease.create[F](newId, newSeg)
                 _ <- stateRef.set(
@@ -334,8 +333,7 @@ class MmapWalEngine[F[_]: Async] private (
               val newId = st.nextSegmentId
               for
                 newSeg <- F.delay(
-                  MmapSegment
-                    .create(segmentPath(newId), splitIndex, segmentSize)
+                  createSegment(segmentPath(newId), splitIndex, segmentSize)
                 )
                 newLease <- SegmentLease.create[F](newId, newSeg)
               yield (newLease, newId + 1, Some(oldActive))
@@ -352,10 +350,7 @@ class MmapWalEngine[F[_]: Async] private (
               lastCheckpointedCount = nextIdxState.size
             )
           )
-          _ <- obsoleteIds.traverse_ { sid =>
-            st.sealedLeases.get(sid).traverse_(_.retire(deleteFile = true))
-          }
-          _ <- retiredActiveOpt.traverse_(_.retire(deleteFile = true))
+          // Checkpoint first: a crash must never leave it pointing at deleted segments
           _ <-
             if nextIdxState.nonEmpty then
               F.delay(
@@ -366,6 +361,10 @@ class MmapWalEngine[F[_]: Async] private (
                 )
               )
             else F.delay { val _ = JFiles.deleteIfExists(checkpointPath) }
+          _ <- obsoleteIds.traverse_ { sid =>
+            st.sealedLeases.get(sid).traverse_(_.retire(deleteFile = true))
+          }
+          _ <- retiredActiveOpt.traverse_(_.retire(deleteFile = true))
         yield ()
       }
     }
@@ -376,7 +375,7 @@ class MmapWalEngine[F[_]: Async] private (
         st <- stateRef.get
         newId = st.nextSegmentId
         newSeg <- F.delay(
-          MmapSegment.create(segmentPath(newId), 1L, segmentSize)
+          createSegment(segmentPath(newId), 1L, segmentSize)
         )
         newLease <- SegmentLease.create[F](newId, newSeg)
         _ <- stateRef.set(
@@ -714,6 +713,8 @@ object MmapWalEngine:
       }
       mutex <- Mutex[F]
       hs <- F.delay(MmapHardState.open(dataDir.resolve("hard_state.bin")))
+      // make wal/, snapshots/ and hard_state.bin entries durable before any ack
+      _ <- F.delay(fsyncDirectory(dataDir))
       result <- F
         .defer {
           discoverSegments(dataDir.resolve("wal")).flatMap { existingSegments =>
@@ -768,7 +769,7 @@ object MmapWalEngine:
     val F = Async[F]
     val segPath = dataDir.resolve("wal").resolve("segment-000001.wal")
     for
-      activeSeg <- F.delay(MmapSegment.create(segPath, 1L, segmentSize))
+      activeSeg <- F.delay(createSegment(segPath, 1L, segmentSize))
       activeLease <- SegmentLease.create[F](1, activeSeg)
       stRef <- Ref.of[F, EngineState[F]](
         EngineState(
@@ -813,8 +814,14 @@ object MmapWalEngine:
         .flatMap(_._3.lastOption.map(_._1.index))
         .lastOption
         .getOrElse(0L)
+      openedSegIds = segTriples.map(_._1).toSet
       usableCkpt = ckptOpt.filter { ckpt =>
-        !anyHealed && ckpt.lastIndex <= walLastIdx
+        !anyHealed && ckpt.lastIndex <= walLastIdx &&
+        // allocation-free scan: the checkpoint may index millions of entries
+        (ckpt.firstIndex to ckpt.lastIndex).forall { i =>
+          val sid = ckpt.getSegmentId(i)
+          sid == -1 || openedSegIds.contains(sid)
+        }
       }
       discardFloor = ckptOpt.map(_.firstIndex).getOrElse(1L)
       rebuiltIdx0 = buildRecoveredIndex(usableCkpt, segTriples)
@@ -828,7 +835,7 @@ object MmapWalEngine:
             dataDir.resolve("wal").resolve(f"segment-$freshId%06d.wal")
           F.delay {
             val freshSeg =
-              MmapSegment.create(freshPath, discardFloor, segmentSize)
+              createSegment(freshPath, discardFloor, segmentSize)
             segTriples.foreach { case (_, oldSeg, _) =>
               oldSeg.close()
               val _ = JFiles.deleteIfExists(oldSeg.path)
@@ -1213,6 +1220,16 @@ object MmapWalEngine:
       StandardCopyOption.ATOMIC_MOVE
     )
     Option(destPath.getParent).foreach(fsyncDirectory)
+
+  // fsync the parent dir so the new segment's directory entry survives power loss
+  private def createSegment(
+      path: JPath,
+      firstIndex: Long,
+      size: Long
+  ): MmapSegment =
+    val seg = MmapSegment.create(path, firstIndex, size)
+    Option(path.getParent).foreach(fsyncDirectory)
+    seg
 
   private def fsyncDirectory(dir: JPath): Unit =
     try

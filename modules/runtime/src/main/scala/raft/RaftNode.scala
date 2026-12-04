@@ -1223,7 +1223,18 @@ private final class RaftNodeImpl[F[_]: Async, R](
 
   private def runEventLoop: F[Unit] =
     val networkStream = transport.receive.evalMap { case (from, msg) =>
-      processEvent(Some(from), msg)
+      val claimed = msg match
+        case m: RequestVoteRequest     => m.candidateId
+        case m: AppendEntriesRequest   => m.leaderId
+        case m: InstallSnapshotRequest => m.leaderId
+        case m: TimeoutNowRequest      => m.leaderId
+        case _                         => from
+      // a peer must not vote-request or lead in another node's name
+      if claimed == from then processEvent(Some(from), msg)
+      else
+        logger.warn(
+          s"Dropping ${msg.getClass.getSimpleName} on ${config.localId.value}: embedded id ${claimed.value} != sender ${from.value}"
+        )
     }
     val timerStream = Stream
       .repeatEval(msgQueue.take)

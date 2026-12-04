@@ -40,4 +40,7 @@ class StorageBackedStableStore[F[_]: Monad](engine: StorageEngine[F])
     engine.readHardState
 
   def setHardState(term: Term, votedFor: Option[NodeId]): F[Unit] =
-    engine.writeHardState(HardState(term.value, votedFor))
+    // Keep commitIndex: recovery uses it as minProtectedIndex.
+    engine.readHardState.flatMap(s =>
+      engine.writeHardState(s.copy(term = term.value, votedFor = votedFor))
+    )

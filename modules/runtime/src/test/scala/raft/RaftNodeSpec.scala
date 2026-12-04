@@ -17,6 +17,12 @@ import raft.impl.{
   InMemStableStore,
   InMemTransport
 }
+import raft.message.RaftMessage.{
+  AppendEntriesRequest,
+  InstallSnapshotRequest,
+  RequestVoteRequest,
+  TimeoutNowRequest
+}
 import raft.spi.{CompactionPolicy, StateMachine}
 import raft.state.*
 import raft.state.NodeState.*
@@ -103,6 +109,96 @@ class RaftNodeSpec extends AnyFlatSpec with Matchers:
       vf shouldBe Some(NodeId("node-2"))
     }
     prog.unsafeRunSync()
+  }
+
+  "RaftNode" should "drop a RequestVote whose candidateId differs from the transport sender" in {
+    val n1 = NodeId("n1")
+    val n2 = NodeId("n2")
+    val n3 = NodeId("n3")
+    val cfg = RaftConfig(
+      localId = n1,
+      electionTimeoutMin = 10.seconds,
+      electionTimeoutMax = 20.seconds
+    )
+
+    val prog = for
+      transport <- InMemTransport[IO](n1)
+      timerSvc <- DefaultTimerService[IO]
+      sm <- Ref
+        .of[IO, Map[String, String]](Map.empty)
+        .map(new KvStateMachine(_))
+      logStore <- InMemLogStore[IO]()
+      stableStore <- InMemStableStore[IO]()
+      votedFor <- RaftNode[IO](
+        cfg,
+        ClusterConfig(Set(n1, n2, n3)),
+        transport,
+        logStore,
+        stableStore,
+        sm,
+        timerSvc
+      ).use { node =>
+        for
+          _ <- node.start
+          // n2 impersonating n3, then a genuine vote request from n2 in the same term
+          _ <- transport.inbox.offer(n2 -> RequestVoteRequest(5L, n3, 0L, 0L))
+          _ <- transport.inbox.offer(n2 -> RequestVoteRequest(5L, n2, 0L, 0L))
+          _ <- awaitCondition(stableStore.votedFor.map(_.isDefined))
+          vf <- stableStore.votedFor
+        yield vf
+      }
+    yield votedFor shouldBe Some(n2)
+
+    prog.unsafeRunSync()
+  }
+
+  it should "drop AppendEntries, InstallSnapshot and TimeoutNow whose leaderId differs from the transport sender" in {
+    val n1 = NodeId("n1")
+    val n2 = NodeId("n2")
+    val n3 = NodeId("n3")
+    val cfg = RaftConfig(
+      localId = n1,
+      electionTimeoutMin = 10.seconds,
+      electionTimeoutMax = 20.seconds
+    )
+    // each would move n1 to term >= 9 if processed
+    val spoofed = List(
+      AppendEntriesRequest(9L, n3, 0L, 0L, Nil, 0L),
+      InstallSnapshotRequest(9L, n3, 5L, 9L, 0L, Bytes.empty, done = true),
+      TimeoutNowRequest(9L, n3)
+    )
+
+    spoofed.foreach { msg =>
+      val prog = for
+        transport <- InMemTransport[IO](n1)
+        timerSvc <- DefaultTimerService[IO]
+        sm <- Ref
+          .of[IO, Map[String, String]](Map.empty)
+          .map(new KvStateMachine(_))
+        logStore <- InMemLogStore[IO]()
+        stableStore <- InMemStableStore[IO]()
+        term <- RaftNode[IO](
+          cfg,
+          ClusterConfig(Set(n1, n2, n3)),
+          transport,
+          logStore,
+          stableStore,
+          sm,
+          timerSvc
+        ).use { node =>
+          for
+            _ <- node.start
+            _ <- transport.inbox.offer(n2 -> msg)
+            // genuine marker processed after the spoofed message (FIFO inbox)
+            _ <- transport.inbox.offer(n2 -> RequestVoteRequest(5L, n2, 0L, 0L))
+            _ <- awaitCondition(stableStore.currentTerm.map(_.value >= 5L))
+            t <- stableStore.currentTerm
+          yield t.value
+        }
+      yield withClue(msg.getClass.getSimpleName)(term shouldBe 5L)
+
+      prog.unsafeRunSync()
+    }
   }
 
   "RaftNode (3-node cluster)" should "commit proposeAndCommit, serve readIndex & leaseRead, and reject follower writes" in {

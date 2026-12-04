@@ -226,6 +226,22 @@ class StorageBackedAdaptersSpec
           Some(NodeId("atomic-leader"))
         )
     }
+
+    "should preserve commitIndex across setHardState" in {
+      val tmpDir = Files.createTempDirectory("raft-adapter-commit-test-")
+      MmapWalEngine.open[IO](tmpDir).flatMap { engine =>
+        val stableStore = StorageBackedStableStore(engine)
+        (for
+          _ <- engine.writeHardState(HardState(3L, None, 500L))
+          _ <- stableStore.setHardState(
+            Term.unsafeFrom(4L),
+            Some(NodeId("n2"))
+          )
+          hs <- engine.readHardState
+        yield hs shouldBe HardState(4L, Some(NodeId("n2")), 500L))
+          .guarantee(engine.close *> IO(deleteRecursive(tmpDir)))
+      }
+    }
   }
 
   "StorageBackedSnapshotStore" - {
